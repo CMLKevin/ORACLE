@@ -327,6 +327,154 @@ export function extractJson<T>(content: string): T | null {
   return null;
 }
 
+// ============================================================
+// JSON Response with Retry
+// ============================================================
+
+export interface JsonCallOptions {
+  temperature?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  maxRetries?: number;
+  requiredFields?: string[];
+  layer?: number;
+  step?: string;
+}
+
+export interface JsonCallResult<T> {
+  data: T;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  model: string;
+  latencyMs: number;
+  attempts: number;
+  warnings: string[];
+}
+
+export async function callModelForJson<T>(
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+  options: JsonCallOptions = {}
+): Promise<JsonCallResult<T>> {
+  const {
+    temperature = 0.7,
+    maxTokens = 10000,
+    reasoning = true,
+    maxRetries = 3,
+    requiredFields = [],
+    layer,
+    step,
+  } = options;
+
+  const warnings: string[] = [];
+  let lastError: Error | null = null;
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalTokens = 0;
+  let lastModel = model;
+  let totalLatency = 0;
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      const result = await callReasoningModel(model, systemPrompt, userPrompt, {
+        temperature,
+        maxTokens,
+        reasoning,
+      });
+
+      totalPromptTokens = result.usage.promptTokens;
+      totalCompletionTokens = result.usage.completionTokens;
+      totalTokens = result.usage.totalTokens;
+      lastModel = result.model;
+      totalLatency = result.latencyMs;
+
+      // Extract JSON
+      const data = extractJson<T>(result.content);
+
+      if (!data) {
+        const preview = result.content.substring(0, 200);
+        const errorMsg = `Failed to parse JSON from model response (attempt ${attempt + 1})`;
+        console.warn(`[callModelForJson] ${errorMsg}. Preview: ${preview}...`);
+
+        if (attempt < maxRetries - 1) {
+          warnings.push(`${errorMsg}. Retrying...`);
+          await sleep(getRetryDelayWithJitter(attempt));
+          continue;
+        }
+
+        throw new Error(`Malformed response: Unable to parse JSON after ${maxRetries} attempts`);
+      }
+
+      // Validate required fields
+      if (requiredFields.length > 0) {
+        const obj = data as Record<string, unknown>;
+        const missingFields = requiredFields.filter(
+          (field) => !(field in obj) || obj[field] === undefined || obj[field] === null
+        );
+
+        if (missingFields.length > 0) {
+          const errorMsg = `Missing required fields: ${missingFields.join(", ")} (attempt ${attempt + 1})`;
+          console.warn(`[callModelForJson] ${errorMsg}`);
+
+          if (attempt < maxRetries - 1) {
+            warnings.push(`${errorMsg}. Retrying...`);
+            await sleep(getRetryDelayWithJitter(attempt));
+            continue;
+          }
+
+          throw new Error(`Malformed response: ${errorMsg} after ${maxRetries} attempts`);
+        }
+      }
+
+      // Success!
+      if (attempt > 0) {
+        warnings.push(`Succeeded on attempt ${attempt + 1}`);
+      }
+
+      return {
+        data,
+        usage: {
+          promptTokens: totalPromptTokens,
+          completionTokens: totalCompletionTokens,
+          totalTokens,
+        },
+        model: lastModel,
+        latencyMs: totalLatency,
+        attempts: attempt + 1,
+        warnings,
+      };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+
+      // Check if this is a retryable error
+      const errorMessage = lastError.message.toLowerCase();
+      const isRetryable =
+        errorMessage.includes("malformed") ||
+        errorMessage.includes("parse") ||
+        errorMessage.includes("json") ||
+        errorMessage.includes("missing") ||
+        isRetryableError(error);
+
+      if (isRetryable && attempt < maxRetries - 1) {
+        const delay = getRetryDelayWithJitter(attempt);
+        warnings.push(`Attempt ${attempt + 1} failed: ${lastError.message}. Retrying in ${Math.round(delay)}ms...`);
+        await sleep(delay);
+        continue;
+      }
+
+      // Log the final failure context
+      console.error(`[callModelForJson] Layer ${layer ?? "?"}/${step ?? "?"}: Final failure after ${attempt + 1} attempts`);
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error("Failed after maximum retries");
+}
+
 export async function testConnection(): Promise<{ success: boolean; message: string; latencyMs?: number }> {
   try {
     const result = await callModel({

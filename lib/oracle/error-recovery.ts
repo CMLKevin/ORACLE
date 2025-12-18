@@ -281,6 +281,194 @@ export function getRetryDelay(attemptCount: number, baseDelay: number = 1000, ma
 }
 
 // ============================================================
+// Malformed Response Detection
+// ============================================================
+
+export interface MalformedResponseError {
+  type: "missing_field" | "invalid_type" | "invalid_value" | "empty_response" | "truncated" | "invalid_json";
+  field?: string;
+  expectedType?: string;
+  actualValue?: unknown;
+  message: string;
+}
+
+export function isMalformedResponse(response: unknown, expectedFields: string[]): MalformedResponseError | null {
+  // Check for empty/null response
+  if (response === null || response === undefined) {
+    return {
+      type: "empty_response",
+      message: "Response is null or undefined",
+    };
+  }
+
+  // Check if response is an object
+  if (typeof response !== "object") {
+    return {
+      type: "invalid_type",
+      expectedType: "object",
+      actualValue: typeof response,
+      message: `Expected object, got ${typeof response}`,
+    };
+  }
+
+  // Check for required fields
+  const obj = response as Record<string, unknown>;
+  for (const field of expectedFields) {
+    if (!(field in obj) || obj[field] === undefined || obj[field] === null) {
+      return {
+        type: "missing_field",
+        field,
+        message: `Missing required field: ${field}`,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function detectTruncatedResponse(text: string): boolean {
+  // Common truncation indicators
+  const truncationPatterns = [
+    /\.\.\.$/, // Ends with ...
+    /\.\.\."$/, // Ends with ..."
+    /\.\.\.'$/, // Ends with ...'
+    /":\s*$/, // Ends with ": (incomplete JSON)
+    /,\s*$/, // Ends with , (incomplete JSON array/object)
+    /\[\s*$/, // Ends with [ (incomplete array)
+    /\{\s*$/, // Ends with { (incomplete object)
+  ];
+
+  for (const pattern of truncationPatterns) {
+    if (pattern.test(text.trim())) {
+      return true;
+    }
+  }
+
+  // Check for unbalanced brackets/braces (simple check)
+  const openBrackets = (text.match(/\[/g) || []).length;
+  const closeBrackets = (text.match(/\]/g) || []).length;
+  const openBraces = (text.match(/\{/g) || []).length;
+  const closeBraces = (text.match(/\}/g) || []).length;
+
+  if (openBrackets !== closeBrackets || openBraces !== closeBraces) {
+    return true;
+  }
+
+  return false;
+}
+
+// ============================================================
+// Auto-Retry with Malformed Response Handling
+// ============================================================
+
+export interface RetryConfig {
+  maxRetries: number;
+  baseDelay: number;
+  maxDelay: number;
+  retryOnMalformed: boolean;
+  layer?: number;
+  step?: string;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxRetries: 3,
+  baseDelay: 1000,
+  maxDelay: 30000,
+  retryOnMalformed: true,
+};
+
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  validate: (result: T) => MalformedResponseError | null,
+  config: Partial<RetryConfig> = {}
+): Promise<{ result: T; attempts: number; warnings: string[] }> {
+  const cfg = { ...DEFAULT_RETRY_CONFIG, ...config };
+  let lastError: Error | null = null;
+  let lastMalformedError: MalformedResponseError | null = null;
+  const warnings: string[] = [];
+
+  for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
+    try {
+      const result = await fn();
+
+      // Validate the response
+      const malformedError = validate(result);
+      if (malformedError) {
+        lastMalformedError = malformedError;
+
+        if (cfg.retryOnMalformed && attempt < cfg.maxRetries) {
+          const delay = getRetryDelay(attempt, cfg.baseDelay, cfg.maxDelay);
+          warnings.push(`Attempt ${attempt + 1}: Malformed response (${malformedError.message}). Retrying in ${Math.round(delay)}ms...`);
+          await sleep(delay);
+          continue;
+        }
+
+        // Last attempt - throw the malformed error
+        throw new Error(`Malformed response after ${attempt + 1} attempts: ${malformedError.message}`);
+      }
+
+      // Success!
+      if (attempt > 0) {
+        warnings.push(`Succeeded on attempt ${attempt + 1}`);
+      }
+
+      return { result, attempts: attempt + 1, warnings };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+
+      // Classify the error to see if we should retry
+      const classified = classifyError(error, { layer: cfg.layer, step: cfg.step });
+
+      if (classified.suggestedAction === "retry" && attempt < cfg.maxRetries) {
+        const delay = getRetryDelay(attempt, cfg.baseDelay, cfg.maxDelay);
+        warnings.push(`Attempt ${attempt + 1}: ${classified.userMessage} Retrying in ${Math.round(delay)}ms...`);
+        await sleep(delay);
+        continue;
+      }
+
+      // Non-retryable error or max retries reached
+      throw error;
+    }
+  }
+
+  // Should not reach here, but throw last error as fallback
+  throw lastError || new Error(lastMalformedError?.message || "Unknown retry failure");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ============================================================
+// Layer-Specific Retry Wrappers
+// ============================================================
+
+export async function retryLayerExecution<T>(
+  layer: number,
+  step: string,
+  fn: () => Promise<T>,
+  validate: (result: T) => MalformedResponseError | null,
+  onWarning?: (warning: string) => void
+): Promise<T> {
+  const config: Partial<RetryConfig> = {
+    layer,
+    step,
+    maxRetries: layer === 1 ? 2 : 3, // Layer 1 is critical, fewer retries
+    retryOnMalformed: true,
+  };
+
+  const { result, warnings } = await withRetry(fn, validate, config);
+
+  // Report warnings
+  for (const warning of warnings) {
+    console.warn(`[Layer ${layer}/${step}] ${warning}`);
+    onWarning?.(warning);
+  }
+
+  return result;
+}
+
+// ============================================================
 // Degradation State Builder
 // ============================================================
 

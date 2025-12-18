@@ -15,6 +15,9 @@ import {
   Zap,
   Play,
   Users,
+  RotateCcw,
+  ChevronDown,
+  RefreshCw,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -29,6 +32,13 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { cn, formatDate, formatProbability } from "@/lib/utils";
 import { useToast } from "@/components/ui/use-toast";
 import { AnimatedPercentage } from "@/components/ui/animated-number";
@@ -53,6 +63,26 @@ import { Swords, Calculator } from "lucide-react";
 interface ForecastResponse {
   success: boolean;
   data?: Forecast;
+  error?: { code: string; message: string };
+}
+
+interface RetryOption {
+  layer: number;
+  label: string;
+  description: string;
+}
+
+interface RetryEligibilityResponse {
+  success: boolean;
+  data?: {
+    id: string;
+    status: ForecastStatus;
+    currentLayer: number;
+    errorMessage: string | null;
+    canRetry: boolean;
+    completedLayers: number[];
+    retryOptions: RetryOption[];
+  };
   error?: { code: string; message: string };
 }
 
@@ -147,7 +177,55 @@ export default function ForecastPage() {
     },
   });
 
+  // Query for retry eligibility (only when forecast is FAILED)
+  const { data: retryData } = useQuery<RetryEligibilityResponse>({
+    queryKey: ["forecast-retry", id],
+    queryFn: async () => {
+      const res = await fetch(`/api/forecast/${id}/retry`);
+      if (!res.ok) {
+        throw new Error("Failed to check retry eligibility");
+      }
+      return res.json();
+    },
+    enabled: response?.data?.status === "FAILED",
+  });
+
+  // Mutation to retry the forecast
+  const retryForecast = useMutation({
+    mutationFn: async (resetToLayer?: number) => {
+      const res = await fetch(`/api/forecast/${id}/retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resetToLayer }),
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error?.message || "Failed to retry forecast");
+      }
+      return res.json();
+    },
+    onSuccess: (_, resetToLayer) => {
+      toast({
+        title: "Retry Started",
+        description: resetToLayer !== undefined
+          ? `Retrying forecast from layer ${resetToLayer}...`
+          : "Retrying forecast from the beginning...",
+      });
+      queryClient.invalidateQueries({ queryKey: ["forecast", id] });
+      queryClient.invalidateQueries({ queryKey: ["forecast-retry", id] });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "Retry Failed",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   const forecast = response?.data;
+  const retryOptions = retryData?.data?.retryOptions || [];
+  const canRetry = retryData?.data?.canRetry ?? false;
 
   if (isLoading) {
     return (
@@ -339,18 +417,104 @@ export default function ForecastPage() {
         />
       )}
 
-      {/* Error Alert with Retry */}
-      {forecast.status === "FAILED" && forecast.errorMessage && (
-        <div className="mb-6">
-          <ErrorState
-            title="Forecast Failed"
-            message={forecast.errorMessage}
-            variant="error"
-            onRetry={() => startForecast.mutate()}
-            showTechnicalDetails
-            technicalDetails={`Forecast ID: ${id}\nFailed at Layer: ${forecast.currentLayer}\nTime: ${forecast.completedAt ? formatDate(forecast.completedAt) : 'Unknown'}`}
-          />
-        </div>
+      {/* Error Alert with Comprehensive Retry Options */}
+      {forecast.status === "FAILED" && (
+        <Card className="mb-6 border-destructive/50 bg-destructive/5">
+          <CardHeader className="pb-3">
+            <div className="flex items-start gap-3">
+              <div className="rounded-full bg-destructive/10 p-2">
+                <AlertCircle className="h-5 w-5 text-destructive" />
+              </div>
+              <div className="flex-1">
+                <CardTitle className="text-base text-destructive">
+                  Forecast Failed
+                </CardTitle>
+                <CardDescription className="mt-1">
+                  {forecast.errorMessage || "An unexpected error occurred during processing."}
+                </CardDescription>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {/* Failed Layer Info */}
+            <div className="rounded-lg bg-muted/50 p-3 text-sm">
+              <div className="flex items-center gap-2 text-muted-foreground mb-2">
+                <Layers className="h-4 w-4" />
+                <span>Failed at Layer {forecast.currentLayer}: {getLayerNames(forecast.enableBlackSwan)[forecast.currentLayer]}</span>
+              </div>
+              {/* Show completed layers */}
+              {retryData?.data?.completedLayers && retryData.data.completedLayers.length > 0 && (
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  <CheckCircle2 className="h-4 w-4 text-green-500" />
+                  <span>
+                    Completed: {retryData.data.completedLayers.map(l => getLayerNames(forecast.enableBlackSwan)[l]).join(", ")}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Retry Buttons */}
+            <div className="flex flex-wrap gap-3">
+              {/* Primary Retry Button */}
+              <Button
+                onClick={() => retryForecast.mutate(0)}
+                disabled={retryForecast.isPending}
+                className="gap-2"
+              >
+                {retryForecast.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-4 w-4" />
+                )}
+                Retry from Beginning
+              </Button>
+
+              {/* Layer-specific retry options */}
+              {retryOptions.length > 1 && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="outline"
+                      disabled={retryForecast.isPending}
+                      className="gap-2"
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                      Retry from Layer
+                      <ChevronDown className="h-4 w-4" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-64">
+                    {retryOptions.map((option) => (
+                      <DropdownMenuItem
+                        key={option.layer}
+                        onClick={() => retryForecast.mutate(option.layer)}
+                        className="flex flex-col items-start py-2"
+                      >
+                        <span className="font-medium">{option.label}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {option.description}
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
+
+            {/* Technical Details (collapsible) */}
+            <details className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer hover:text-foreground transition-colors">
+                Technical Details
+              </summary>
+              <pre className="mt-2 rounded-md bg-muted p-2 overflow-x-auto">
+{`Forecast ID: ${id}
+Failed at Layer: ${forecast.currentLayer}
+Time: ${forecast.completedAt ? formatDate(forecast.completedAt) : "Unknown"}
+Error: ${forecast.errorMessage || "Unknown error"}`}
+              </pre>
+            </details>
+          </CardContent>
+        </Card>
       )}
 
       {/* Main Content */}
