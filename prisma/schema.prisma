@@ -1,0 +1,46 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Forecast {
+  id                   String    @id @default(cuid())
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  // Input
+  statusQuo            String
+  resolutionConditions String
+
+  // Configuration
+  webResearchModel     String
+  reasoningModel       String
+  enableBlackSwan      Boolean   @default(true)
+
+  // Status (PENDING, RUNNING, COMPLETED, FAILED)
+  status               String    @default("PENDING")
+  currentLayer         Int       @default(0)
+  errorMessage         String?
+
+  // Results (populated as layers complete)
+  decomposition        String?   // JSON stored as text
+  swarmEstimates       String?   // JSON stored as text
+  debateTranscript     String?   // JSON stored as text
+  blackSwans           String?   // JSON stored as text
+  calibration          String?   // JSON stored as text
+  finalDistribution    String?   // JSON stored as text
+
+  // Timing
+  startedAt            DateTime?
+  completedAt          DateTime?
+
+  // Token tracking
+  totalTokensUsed      Int       @default(0)
+
+  @@index([status])
+  @@index([createdAt])
+}

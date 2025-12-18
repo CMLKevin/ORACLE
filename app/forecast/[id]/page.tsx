@@ -1,0 +1,765 @@
+"use client";
+
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useParams } from "next/navigation";
+import Link from "next/link";
+import {
+  Loader2,
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Clock,
+  Layers,
+  FileText,
+  TrendingUp,
+  Zap,
+  Play,
+  Users,
+} from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Separator } from "@/components/ui/separator";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn, formatDate, formatProbability } from "@/lib/utils";
+import { useToast } from "@/components/ui/use-toast";
+import { AnimatedPercentage } from "@/components/ui/animated-number";
+import { StepsProgress } from "@/components/ui/progress-bar";
+import { ForecastDetailSkeleton } from "@/components/ui/loading-skeleton";
+import { ErrorState } from "@/components/ui/error-state";
+import { Forecast, ForecastStatus } from "@/lib/types";
+import { DecompositionView } from "@/components/forecast/decomposition-view";
+import { ResearchProgress } from "@/components/forecast/research-progress";
+import { TimeEstimate } from "@/components/forecast/time-estimate";
+import { InterimResults } from "@/components/forecast/interim-results";
+import { SwarmResultsView } from "@/components/forecast/swarm-results-view";
+import { SwarmProgress } from "@/components/forecast/swarm-progress";
+import { DebateResultsView } from "@/components/forecast/debate-results-view";
+import { DebateProgress } from "@/components/forecast/debate-progress";
+import { BlackSwanProgress } from "@/components/forecast/black-swan-progress";
+import { BlackSwanResultsView } from "@/components/forecast/black-swan-results-view";
+import { CalibrationProgress } from "@/components/forecast/calibration-progress";
+import { CalibrationResultsView } from "@/components/forecast/calibration-results-view";
+import { Swords, Calculator } from "lucide-react";
+
+interface ForecastResponse {
+  success: boolean;
+  data?: Forecast;
+  error?: { code: string; message: string };
+}
+
+const LAYER_NAMES_FULL = [
+  "Pending",
+  "Decomposition",
+  "Estimation Swarm",
+  "Adversarial Debate",
+  "Black Swan Detection",
+  "Calibration",
+];
+
+const LAYER_NAMES_NO_BLACKSWAN = [
+  "Pending",
+  "Decomposition",
+  "Estimation Swarm",
+  "Adversarial Debate",
+  "Calibration",
+];
+
+function getLayerNames(enableBlackSwan: boolean) {
+  return enableBlackSwan ? LAYER_NAMES_FULL : LAYER_NAMES_NO_BLACKSWAN;
+}
+
+function getTotalLayers(enableBlackSwan: boolean) {
+  return enableBlackSwan ? 5 : 4;
+}
+
+function getDisplayLayer(currentLayer: number, enableBlackSwan: boolean) {
+  // When black swan is disabled, Layer 5 (calibration) becomes display Layer 4
+  if (!enableBlackSwan && currentLayer === 5) {
+    return 4;
+  }
+  return currentLayer;
+}
+
+export default function ForecastPage() {
+  const params = useParams();
+  const id = params.id as string;
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  const {
+    data: response,
+    isLoading,
+    error,
+    refetch,
+  } = useQuery<ForecastResponse>({
+    queryKey: ["forecast", id],
+    queryFn: async () => {
+      const res = await fetch(`/api/forecast/${id}`);
+      if (!res.ok) {
+        throw new Error("Failed to fetch forecast");
+      }
+      return res.json();
+    },
+    refetchInterval: (query) => {
+      // Poll every 3 seconds if forecast is running
+      const data = query.state.data;
+      if (data?.data?.status === "RUNNING") {
+        return 3000;
+      }
+      return false;
+    },
+  });
+
+  // Mutation to start the forecast
+  const startForecast = useMutation({
+    mutationFn: async () => {
+      const res = await fetch(`/api/forecast/${id}/run`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error?.message || "Failed to start forecast");
+      }
+      return res.json();
+    },
+    onSuccess: () => {
+      toast({
+        title: "Forecast Started",
+        description: "The forecast pipeline has begun processing.",
+      });
+      queryClient.invalidateQueries({ queryKey: ["forecast", id] });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "Failed to Start Forecast",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const forecast = response?.data;
+
+  if (isLoading) {
+    return (
+      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        <ForecastDetailSkeleton />
+      </div>
+    );
+  }
+
+  if (error || !forecast) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">
+        <Alert variant="destructive">
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>Error</AlertTitle>
+          <AlertDescription>
+            {response?.error?.message || "Failed to load forecast"}
+          </AlertDescription>
+        </Alert>
+        <div className="mt-4">
+          <Link href="/">
+            <Button variant="outline">
+              <ArrowLeft className="mr-2 h-4 w-4" />
+              Back to Home
+            </Button>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  // Check if decomposition data exists
+  const hasDecomposition = Boolean(
+    forecast.decomposition &&
+    typeof forecast.decomposition === "object" &&
+    "parsedQuestion" in forecast.decomposition
+  );
+
+  // Check if swarm estimates exist
+  const hasSwarmEstimates = Boolean(
+    forecast.swarmEstimates &&
+    typeof forecast.swarmEstimates === "object" &&
+    "agents" in forecast.swarmEstimates
+  );
+
+  // Check if debate transcript exists
+  const hasDebateTranscript = Boolean(
+    forecast.debateTranscript &&
+    typeof forecast.debateTranscript === "object" &&
+    "round1" in forecast.debateTranscript
+  );
+
+  // Check if black swan data exists
+  const hasBlackSwans = Boolean(
+    forecast.blackSwans &&
+    typeof forecast.blackSwans === "object" &&
+    "scenarios" in forecast.blackSwans
+  );
+
+  // Check if calibration data exists
+  const hasCalibration = Boolean(
+    forecast.calibration &&
+    typeof forecast.calibration === "object" &&
+    "finalDistribution" in forecast.calibration
+  );
+
+  // Get sub-questions for swarm view
+  const subQuestions = hasDecomposition
+    ? (forecast.decomposition as { subQuestions: { id: string; question: string }[] }).subQuestions
+    : [];
+
+  // Get base rate from decomposition
+  const baseRate = hasDecomposition
+    ? (forecast.decomposition as { synthesizedBaseRate: { estimate: number } }).synthesizedBaseRate.estimate
+    : 0;
+
+  return (
+    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+      {/* Header */}
+      <div className="mb-6 flex items-center justify-between">
+        <div>
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground mb-2 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 transition-colors"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Home
+          </Link>
+          <h1 className="text-2xl font-bold tracking-tight">
+            Forecast #{id.slice(0, 8)}
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Created {formatDate(forecast.createdAt)}
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          {forecast.status === "PENDING" && (
+            <Button
+              onClick={() => startForecast.mutate()}
+              disabled={startForecast.isPending}
+            >
+              {startForecast.isPending ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <Play className="mr-2 h-4 w-4" />
+              )}
+              Start Forecast
+            </Button>
+          )}
+          <StatusBadge status={forecast.status} />
+        </div>
+      </div>
+
+      {/* Progress Tracker - Show for RUNNING status */}
+      {forecast.status === "RUNNING" && (
+        <Card className="mb-6">
+          <CardHeader className="pb-3">
+            <div className="flex items-center justify-between">
+              <CardTitle className="text-base">Processing Progress</CardTitle>
+              <span className="text-sm text-muted-foreground">
+                Layer {getDisplayLayer(forecast.currentLayer, forecast.enableBlackSwan)} of {getTotalLayers(forecast.enableBlackSwan)}
+              </span>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <StepsProgress
+              steps={getLayerNames(forecast.enableBlackSwan).slice(1)}
+              currentStep={getDisplayLayer(forecast.currentLayer, forecast.enableBlackSwan) - 1}
+            />
+            {forecast.startedAt && (
+              <TimeEstimate
+                startedAt={forecast.startedAt}
+                currentLayer={forecast.currentLayer}
+              />
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Layer 1 Research Progress - Show during Layer 1 */}
+      {forecast.status === "RUNNING" && forecast.currentLayer === 1 && (
+        <ResearchProgress className="mb-6" />
+      )}
+
+      {/* Layer 2 Swarm Progress - Show during Layer 2 */}
+      {forecast.status === "RUNNING" && forecast.currentLayer === 2 && (
+        <div className="mb-6">
+          <SwarmProgress />
+        </div>
+      )}
+
+      {/* Layer 3 Debate Progress - Show during Layer 3 */}
+      {forecast.status === "RUNNING" && forecast.currentLayer === 3 && (
+        <div className="mb-6">
+          <DebateProgress currentRound={null} />
+        </div>
+      )}
+
+      {/* Layer 4 Black Swan Progress - Show during Layer 4 (only if enabled) */}
+      {forecast.status === "RUNNING" && forecast.currentLayer === 4 && forecast.enableBlackSwan && (
+        <div className="mb-6">
+          <BlackSwanProgress
+            scenariosGenerated={0}
+            searchesCompleted={0}
+            totalSearches={0}
+            researchRounds={0}
+          />
+        </div>
+      )}
+
+      {/* Layer 5 Calibration Progress - Show during Layer 5 */}
+      {forecast.status === "RUNNING" && forecast.currentLayer === 5 && (
+        <div className="mb-6">
+          <CalibrationProgress
+            stepsCompleted={[]}
+          />
+        </div>
+      )}
+
+      {/* Interim Results - Show during running if we have partial data */}
+      {forecast.status === "RUNNING" && (hasDecomposition || hasSwarmEstimates || hasDebateTranscript || hasBlackSwans) && (
+        <InterimResults
+          className="mb-6"
+          currentLayer={forecast.currentLayer}
+          decomposition={hasDecomposition ? forecast.decomposition as any : undefined}
+          swarmEstimates={hasSwarmEstimates ? forecast.swarmEstimates as any : undefined}
+          debateTranscript={hasDebateTranscript ? forecast.debateTranscript as any : undefined}
+          blackSwans={hasBlackSwans ? forecast.blackSwans as any : undefined}
+        />
+      )}
+
+      {/* Error Alert with Retry */}
+      {forecast.status === "FAILED" && forecast.errorMessage && (
+        <div className="mb-6">
+          <ErrorState
+            title="Forecast Failed"
+            message={forecast.errorMessage}
+            variant="error"
+            onRetry={() => startForecast.mutate()}
+            showTechnicalDetails
+            technicalDetails={`Forecast ID: ${id}\nFailed at Layer: ${forecast.currentLayer}\nTime: ${forecast.completedAt ? formatDate(forecast.completedAt) : 'Unknown'}`}
+          />
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="grid gap-6 md:grid-cols-3">
+        {/* Left Column - Main Content */}
+        <div className="md:col-span-2 space-y-6">
+          {/* Results for Completed Forecasts */}
+          {forecast.status === "COMPLETED" && forecast.finalDistribution && (
+            <Card className="border-2 border-primary/20">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <TrendingUp className="h-4 w-4" />
+                  Forecast Result
+                </CardTitle>
+                <CardDescription>
+                  {hasCalibration
+                    ? "Fully calibrated with distribution synthesis"
+                    : hasBlackSwans
+                      ? "Adjusted for black swan scenarios and tail risks"
+                      : hasDebateTranscript
+                        ? "Refined through adversarial debate"
+                        : hasSwarmEstimates
+                          ? "Aggregated from 5-agent estimation swarm"
+                          : "Based on Layer 1 base rate synthesis"}
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="text-center py-6">
+                  <div className="text-6xl font-bold mb-2">
+                    <AnimatedPercentage
+                      value={(forecast.finalDistribution.finalDistribution?.pointEstimate || 0) * 100}
+                      decimals={1}
+                      isDecimal={false}
+                    />
+                  </div>
+                  <p className="text-muted-foreground mb-4">
+                    Point Estimate {hasCalibration ? "(Calibrated)" : hasDebateTranscript ? "(Debate Refined)" : hasSwarmEstimates ? "(Swarm Median)" : "(Base Rate)"}
+                  </p>
+                  {forecast.finalDistribution.finalDistribution?.ci90 && (
+                    <div className="flex justify-center gap-8 text-sm">
+                      <div>
+                        <p className="text-muted-foreground">50% CI</p>
+                        <p className="font-medium">
+                          {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[0] || 0)} -{" "}
+                          {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[1] || 0)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-muted-foreground">90% CI</p>
+                        <p className="font-medium">
+                          {formatProbability(forecast.finalDistribution.finalDistribution.ci90[0])} -{" "}
+                          {formatProbability(forecast.finalDistribution.finalDistribution.ci90[1])}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  {/* Show swarm-specific stats if available */}
+                  {hasSwarmEstimates && forecast.finalDistribution.finalDistribution?.convergenceScore !== undefined && (
+                    <div className="mt-4 pt-4 border-t flex justify-center gap-8 text-sm">
+                      <div>
+                        <p className="text-muted-foreground">Swarm Mean</p>
+                        <p className="font-medium">
+                          {formatProbability(forecast.finalDistribution.finalDistribution.swarmMean || 0)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-muted-foreground">Convergence</p>
+                        <p className="font-medium">
+                          {((forecast.finalDistribution.finalDistribution.convergenceScore || 0) * 100).toFixed(0)}%
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-muted-foreground">Agents</p>
+                        <p className="font-medium">
+                          {forecast.finalDistribution.finalDistribution.successfulAgents || 0}/5
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <Alert className="mt-4">
+                  <Zap className="h-4 w-4" />
+                  <AlertDescription>
+                    {hasCalibration
+                      ? "This estimate is fully calibrated through all 5 layers: Decomposition, Estimation Swarm, Adversarial Debate, Black Swan Detection, and Calibration & Distribution Synthesis."
+                      : hasBlackSwans
+                        ? "This estimate is based on Layers 1-4: Decomposition, Estimation Swarm, Adversarial Debate, and Black Swan Detection. CI90 has been adjusted for tail risks."
+                        : hasDebateTranscript
+                          ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm) + Layer 3 (Adversarial Debate). Layers 4-5 will be available in future phases."
+                          : hasSwarmEstimates
+                            ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm). Layers 3-5 will be available in future phases."
+                            : "This is the base rate from Layer 1 (Decomposition). Full calibration through Layers 2-5 will be available in future phases."}
+                  </AlertDescription>
+                </Alert>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Tabs for different views */}
+          <Tabs defaultValue={hasCalibration ? "calibration" : hasBlackSwans ? "blackswan" : hasDebateTranscript ? "debate" : hasSwarmEstimates ? "swarm" : hasDecomposition ? "decomposition" : "input"}>
+            <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 pb-2">
+            <TabsList className="inline-flex w-max sm:w-auto">
+              <TabsTrigger value="input">Input</TabsTrigger>
+              {hasDecomposition && (
+                <TabsTrigger value="decomposition">
+                  Decomposition
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 1
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasSwarmEstimates && (
+                <TabsTrigger value="swarm">
+                  <Users className="h-3 w-3 mr-1" />
+                  Estimation Swarm
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 2
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasDebateTranscript && (
+                <TabsTrigger value="debate">
+                  <Swords className="h-3 w-3 mr-1" />
+                  Adversarial Debate
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 3
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasBlackSwans && (
+                <TabsTrigger value="blackswan">
+                  <Zap className="h-3 w-3 mr-1" />
+                  Black Swan Detection
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 4
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasCalibration && (
+                <TabsTrigger value="calibration">
+                  <Calculator className="h-3 w-3 mr-1" />
+                  Calibration
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 5
+                  </Badge>
+                </TabsTrigger>
+              )}
+            </TabsList>
+            </div>
+
+            <TabsContent value="input" className="mt-4 animate-in fade-in-50 duration-300">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <FileText className="h-4 w-4" />
+                    Forecast Input
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div>
+                    <h4 className="text-sm font-medium mb-2">Status Quo</h4>
+                    <p className="text-sm text-muted-foreground whitespace-pre-wrap leading-relaxed">
+                      {forecast.statusQuo}
+                    </p>
+                  </div>
+                  <Separator />
+                  <div>
+                    <h4 className="text-sm font-medium mb-2">Resolution Criteria</h4>
+                    <p className="text-sm text-muted-foreground whitespace-pre-wrap leading-relaxed">
+                      {forecast.resolutionConditions}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {hasDecomposition && (
+              <TabsContent value="decomposition" className="mt-4">
+                <DecompositionView data={forecast.decomposition as any} />
+              </TabsContent>
+            )}
+
+            {hasSwarmEstimates && (
+              <TabsContent value="swarm" className="mt-4">
+                <SwarmResultsView
+                  output={forecast.swarmEstimates as any}
+                  baseRate={baseRate}
+                  subQuestions={subQuestions}
+                />
+              </TabsContent>
+            )}
+
+            {hasDebateTranscript && hasSwarmEstimates && (
+              <TabsContent value="debate" className="mt-4">
+                <DebateResultsView
+                  output={forecast.debateTranscript as any}
+                  layer2Output={forecast.swarmEstimates as any}
+                />
+              </TabsContent>
+            )}
+
+            {hasBlackSwans && hasDebateTranscript && (
+              <TabsContent value="blackswan" className="mt-4">
+                <BlackSwanResultsView
+                  output={forecast.blackSwans as any}
+                  layer3Estimate={
+                    (forecast.debateTranscript as any)?.round3?.finalEstimates?.length > 0
+                      ? (forecast.debateTranscript as any).round3.finalEstimates.reduce(
+                          (sum: number, e: { finalEstimate: number }) => sum + e.finalEstimate,
+                          0
+                        ) / (forecast.debateTranscript as any).round3.finalEstimates.length
+                      : 0.5
+                  }
+                />
+              </TabsContent>
+            )}
+
+            {hasCalibration && (
+              <TabsContent value="calibration" className="mt-4">
+                <CalibrationResultsView
+                  output={forecast.calibration as any}
+                  question={
+                    hasDecomposition
+                      ? (forecast.decomposition as any).parsedQuestion?.target || forecast.statusQuo
+                      : forecast.statusQuo
+                  }
+                />
+              </TabsContent>
+            )}
+          </Tabs>
+
+          {/* Pending/Running Placeholder */}
+          {forecast.status === "PENDING" && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Layers className="h-4 w-4" />
+                  Results
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="flex flex-col items-center justify-center py-12 text-center">
+                  <Clock className="h-8 w-8 text-muted-foreground mb-4" />
+                  <p className="text-muted-foreground mb-4">
+                    Click "Start Forecast" to begin processing
+                  </p>
+                  <Button
+                    onClick={() => startForecast.mutate()}
+                    disabled={startForecast.isPending}
+                  >
+                    {startForecast.isPending ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Play className="mr-2 h-4 w-4" />
+                    )}
+                    Start Forecast
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {forecast.status === "RUNNING" && !hasDecomposition && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Layers className="h-4 w-4" />
+                  Results
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="flex flex-col items-center justify-center py-12 text-center">
+                  <Loader2 className="h-8 w-8 animate-spin text-muted-foreground mb-4" />
+                  <p className="text-muted-foreground">
+                    Forecast is being processed...
+                  </p>
+                  <p className="text-sm text-muted-foreground mt-1">
+                    Current layer: {getLayerNames(forecast.enableBlackSwan)[getDisplayLayer(forecast.currentLayer, forecast.enableBlackSwan)]}
+                  </p>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+
+        {/* Right Column - Metadata */}
+        <div className="space-y-6">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Configuration</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Web Research Model</span>
+                <span className="font-medium truncate max-w-[180px]">
+                  {forecast.webResearchModel.split("/")[1]}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Reasoning Model</span>
+                <span className="font-medium truncate max-w-[180px]">
+                  {forecast.reasoningModel.split("/")[1]}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Black Swan Detection</span>
+                <Badge variant={forecast.enableBlackSwan ? "default" : "secondary"} className="text-xs">
+                  {forecast.enableBlackSwan ? "Enabled" : "Disabled"}
+                </Badge>
+              </div>
+              <Separator />
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Status</span>
+                <StatusBadge status={forecast.status} size="sm" />
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Current Layer</span>
+                <span>{getDisplayLayer(forecast.currentLayer, forecast.enableBlackSwan)} / {getTotalLayers(forecast.enableBlackSwan)}</span>
+              </div>
+              {forecast.totalTokensUsed > 0 && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Tokens Used</span>
+                  <span>{forecast.totalTokensUsed.toLocaleString()}</span>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Timeline</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Created</span>
+                <span>{formatDate(forecast.createdAt)}</span>
+              </div>
+              {forecast.startedAt && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Started</span>
+                  <span>{formatDate(forecast.startedAt)}</span>
+                </div>
+              )}
+              {forecast.completedAt && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Completed</span>
+                  <span>{formatDate(forecast.completedAt)}</span>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Coming Soon Card - All 5 layers now implemented */}
+          <Card className="bg-muted/30">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm text-muted-foreground">
+                Coming Soon
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ul className="text-xs text-muted-foreground space-y-1">
+                <li>- Export & share options</li>
+                <li>- Forecast comparison tools</li>
+                <li>- Historical accuracy tracking</li>
+                <li>- Custom model configurations</li>
+              </ul>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StatusBadge({
+  status,
+  size = "default",
+}: {
+  status: ForecastStatus;
+  size?: "default" | "sm";
+}) {
+  const config: Record<
+    ForecastStatus,
+    { label: string; variant: "default" | "secondary" | "destructive" | "outline"; icon: typeof CheckCircle2 }
+  > = {
+    PENDING: { label: "Pending", variant: "secondary", icon: Clock },
+    RUNNING: { label: "Running", variant: "default", icon: Loader2 },
+    COMPLETED: { label: "Completed", variant: "outline", icon: CheckCircle2 },
+    FAILED: { label: "Failed", variant: "destructive", icon: AlertCircle },
+  };
+
+  const { label, variant, icon: Icon } = config[status];
+
+  return (
+    <Badge
+      variant={variant}
+      className={cn(
+        "gap-1",
+        size === "sm" && "text-xs px-2 py-0",
+        status === "COMPLETED" && "border-green-500 text-green-600"
+      )}
+    >
+      <Icon
+        className={cn(
+          "h-3 w-3",
+          status === "RUNNING" && "animate-spin"
+        )}
+      />
+      {label}
+    </Badge>
+  );
+}
