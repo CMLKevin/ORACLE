@@ -19,8 +19,11 @@ import {
   recoverProbability,
   recoverAndNormalizeProbabilities,
 } from "./oracle/llm-recovery";
+import { createScopedLogger } from "./oracle/terminal-ui";
 
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const OPENROUTER_DEBUG = process.env.DEBUG_OPENROUTER === "true" || process.env.DEBUG === "true";
+const openRouterLogger = createScopedLogger({ scope: "OPENROUTER", debug: OPENROUTER_DEBUG });
 
 // ============================================================
 // Enhanced Retry Configuration
@@ -194,7 +197,7 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
     };
     const cached = getCachedLLMResponse<ModelCallResult>(cacheKey);
     if (cached) {
-      console.log(`[OpenRouter] Cache HIT for LLM call (model: ${model})`);
+      openRouterLogger.debug("callModel", "Cache HIT for LLM call", { model });
       return cached;
     }
   }
@@ -259,15 +262,23 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
           isUnsupportedStructuredOutputError(errorMessage)
         ) {
           disableNativeStructuredOutput = true;
-          console.warn(
-            `[OpenRouter] Model ${model} rejected structured output params; retrying with prompt-only JSON guardrails`
+          openRouterLogger.warn(
+            "callModel",
+            "Model rejected structured output params; retrying with prompt-only JSON guardrails",
+            { model, status: response.status }
           );
           continue;
         }
 
         if (isRetryableError(null, response.status)) {
           const delay = getRetryDelayWithJitter(attempt);
-          console.log(`[OpenRouter] Retrying (attempt ${attempt + 1}/${maxRetries}) after ${Math.round(delay)}ms - Status: ${response.status}`);
+          openRouterLogger.warn("callModel", "Retry scheduled after API status failure", {
+            attempt: attempt + 1,
+            maxRetries,
+            delayMs: Math.round(delay),
+            status: response.status,
+            model,
+          });
           await sleep(delay);
           continue;
         }
@@ -304,7 +315,13 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
     } catch (error) {
       if (attempt < maxRetries - 1 && isRetryableError(error)) {
         const delay = getRetryDelayWithJitter(attempt);
-        console.log(`[OpenRouter] Retrying (attempt ${attempt + 1}/${maxRetries}) after ${Math.round(delay)}ms - Error: ${error instanceof Error ? error.message : "Unknown"}`);
+        openRouterLogger.warn("callModel", "Retry scheduled after transport/model error", {
+          attempt: attempt + 1,
+          maxRetries,
+          delayMs: Math.round(delay),
+          model,
+          error: error instanceof Error ? error.message : "Unknown",
+        });
         await sleep(delay);
         continue;
       }
@@ -338,7 +355,10 @@ export async function callWebResearchModel(
     const cacheKey = { query: prompt, maxResults: 10 };
     const cached = getCachedWebSearch<ModelCallResult>(cacheKey);
     if (cached) {
-      console.log(`[OpenRouter] Cache HIT for web search: "${prompt.substring(0, 50)}..."`);
+      openRouterLogger.debug("callWebResearchModel", "Cache HIT for web search", {
+        promptPreview: prompt.substring(0, 80),
+        model,
+      });
       return cached;
     }
   }
@@ -561,10 +581,12 @@ export function extractJsonWithPartial<T>(
   // Log if we got partial data but not full JSON
   if (Object.keys(partial).length > 0 && !options?.silent) {
     const ctx = options?.context || createLogContext(0, "extractJsonWithPartial", { expectedType: "unknown" });
-    console.warn(
-      `[extractJsonWithPartial] Layer ${ctx.layer} - ${ctx.step}: ` +
-      `Extracted ${Object.keys(partial).length} of ${requiredFields.length} fields via regex fallback`
-    );
+    openRouterLogger.warn("extractJsonWithPartial", "Recovered partial fields via regex fallback", {
+      layer: ctx.layer,
+      step: ctx.step,
+      extractedFields: Object.keys(partial).length,
+      requiredFields: requiredFields.length,
+    });
   }
 
   return { data: null, partial };
@@ -643,7 +665,12 @@ export async function callModelForJson<T>(
       if (!data) {
         const preview = result.content.substring(0, 200);
         const errorMsg = `Failed to parse JSON from model response (attempt ${attempt + 1})`;
-        console.warn(`[callModelForJson] ${errorMsg}. Preview: ${preview}...`);
+        openRouterLogger.warn("callModelForJson", errorMsg, {
+          preview: `${preview}...`,
+          model,
+          layer,
+          step,
+        });
 
         if (attempt < maxRetries - 1) {
           warnings.push(`${errorMsg}. Retrying...`);
@@ -663,7 +690,12 @@ export async function callModelForJson<T>(
 
         if (missingFields.length > 0) {
           const errorMsg = `Missing required fields: ${missingFields.join(", ")} (attempt ${attempt + 1})`;
-          console.warn(`[callModelForJson] ${errorMsg}`);
+          openRouterLogger.warn("callModelForJson", errorMsg, {
+            model,
+            layer,
+            step,
+            missingFields,
+          });
 
           if (attempt < maxRetries - 1) {
             warnings.push(`${errorMsg}. Retrying...`);
@@ -712,7 +744,12 @@ export async function callModelForJson<T>(
       }
 
       // Log the final failure context
-      console.error(`[callModelForJson] Layer ${layer ?? "?"}/${step ?? "?"}: Final failure after ${attempt + 1} attempts`);
+      openRouterLogger.error("callModelForJson", "Final failure after retries", {
+        layer: layer ?? "?",
+        step: step ?? "?",
+        attempts: attempt + 1,
+        model,
+      });
       throw lastError;
     }
   }

@@ -54,6 +54,7 @@ import {
   executeMultiOutcomeLayer5,
   MultiOutcomeLayer5Context,
 } from "./layer5-calibration";
+import { createScopedLogger } from "./terminal-ui";
 
 // ============================================================
 // Progress Callback Type
@@ -64,6 +65,9 @@ export type ProgressCallback = (
   step: Layer1Step | Layer2Step | Layer3Step | Layer4Step | Layer5Step,
   detail?: string
 ) => void;
+
+const PIPELINE_DEBUG = process.env.DEBUG_PIPELINE === "true" || process.env.DEBUG === "true";
+const pipelineLogger = createScopedLogger({ scope: "PIPELINE", debug: PIPELINE_DEBUG });
 
 // ============================================================
 // Update Forecast in Database
@@ -143,6 +147,12 @@ export async function runLayer1(
   reasoningModel: string,
   onProgress?: ProgressCallback
 ): Promise<Layer1Output> {
+  pipelineLogger.info("runLayer1", "Initializing Layer 1 decomposition", {
+    forecastId,
+    webResearchModel,
+    reasoningModel,
+  });
+
   const ctx: Layer1Context = {
     forecastId,
     statusQuo,
@@ -169,6 +179,11 @@ export async function runLayer1(
       totalTokensUsed: output.researchMetadata?.tokensUsed || 0,
     });
 
+    pipelineLogger.success("runLayer1", "Layer 1 completed", {
+      forecastId,
+      tokensUsed: output.researchMetadata?.tokensUsed || 0,
+    });
+
     return output;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -176,6 +191,7 @@ export async function runLayer1(
       status: "FAILED",
       errorMessage: `Layer 1 failed: ${message}`,
     });
+    pipelineLogger.error("runLayer1", `Layer 1 failed for forecast ${forecastId}`, error);
     throw error;
   }
 }
@@ -190,6 +206,11 @@ export async function runLayer2(
   reasoningModel: string,
   onProgress?: ProgressCallback
 ): Promise<Layer2Output> {
+  pipelineLogger.info("runLayer2", "Initializing Layer 2 swarm estimation", {
+    forecastId,
+    reasoningModel,
+  });
+
   const ctx: Layer2Context = {
     forecastId,
     reasoningModel,
@@ -211,6 +232,12 @@ export async function runLayer2(
       totalTokensUsed: output.metadata.tokensUsed,
     });
 
+    pipelineLogger.success("runLayer2", "Layer 2 completed", {
+      forecastId,
+      tokensUsed: output.metadata.tokensUsed,
+      successfulAgents: output.metadata.successfulAgents,
+    });
+
     return output;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -220,6 +247,7 @@ export async function runLayer2(
       status: "FAILED",
       errorMessage: `Layer 2 failed: ${message}`,
     });
+    pipelineLogger.error("runLayer2", `Layer 2 failed for forecast ${forecastId}`, error);
 
     // Re-throw with context
     if (isLayer2Error) {
@@ -240,6 +268,11 @@ export async function runLayer3(
   reasoningModel: string,
   onProgress?: ProgressCallback
 ): Promise<Layer3Output> {
+  pipelineLogger.info("runLayer3", "Initializing Layer 3 adversarial debate", {
+    forecastId,
+    reasoningModel,
+  });
+
   const ctx: Layer3Context = {
     forecastId,
     reasoningModel,
@@ -261,6 +294,13 @@ export async function runLayer3(
       totalTokensUsed: output.metadata.tokensUsed,
     });
 
+    pipelineLogger.success("runLayer3", "Layer 3 completed", {
+      forecastId,
+      tokensUsed: output.metadata.tokensUsed,
+      successfulAgents: output.metadata.successfulAgents,
+      convergenceScore: output.convergenceMetrics.convergenceScore,
+    });
+
     return output;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -270,6 +310,7 @@ export async function runLayer3(
       status: "FAILED",
       errorMessage: `Layer 3 failed: ${message}`,
     });
+    pipelineLogger.error("runLayer3", `Layer 3 failed for forecast ${forecastId}`, error);
 
     // Re-throw with context
     if (isLayer3Error) {
@@ -291,6 +332,12 @@ export async function runLayer4(
   reasoningModel: string,
   onProgress?: ProgressCallback
 ): Promise<Layer4Output> {
+  pipelineLogger.info("runLayer4", "Initializing Layer 4 black swan analysis", {
+    forecastId,
+    webResearchModel,
+    reasoningModel,
+  });
+
   const ctx: Layer4Context = {
     forecastId,
     webResearchModel,
@@ -312,6 +359,12 @@ export async function runLayer4(
       currentLayer: 4,
     });
 
+    pipelineLogger.success("runLayer4", "Layer 4 completed", {
+      forecastId,
+      scenarios: output.scenarios.length,
+      tokensUsed: output.metadata.tokensUsed,
+    });
+
     return output;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -321,6 +374,7 @@ export async function runLayer4(
       status: "FAILED",
       errorMessage: `Layer 4 failed: ${message}`,
     });
+    pipelineLogger.error("runLayer4", `Layer 4 failed for forecast ${forecastId}`, error);
 
     // Re-throw with context
     if (isLayer4Error) {
@@ -342,6 +396,12 @@ export async function runLayer5(
   reasoningModel: string,
   onProgress?: ProgressCallback
 ): Promise<Layer5Output> {
+  pipelineLogger.info("runLayer5", "Initializing Layer 5 calibration", {
+    forecastId,
+    reasoningModel,
+    withBlackSwan: Boolean(layer4Output),
+  });
+
   const ctx: Layer5Context = {
     forecastId,
     reasoningModel,
@@ -362,6 +422,12 @@ export async function runLayer5(
       currentLayer: 5,
     });
 
+    pipelineLogger.success("runLayer5", "Layer 5 completed", {
+      forecastId,
+      synthesisTokensUsed: output.metadata.synthesisTokensUsed,
+      pointEstimate: output.finalDistribution.pointEstimate,
+    });
+
     return output;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -371,6 +437,7 @@ export async function runLayer5(
       status: "FAILED",
       errorMessage: `Layer 5 failed: ${message}`,
     });
+    pipelineLogger.error("runLayer5", `Layer 5 failed for forecast ${forecastId}`, error);
 
     // Re-throw with context
     if (isLayer5Error) {
@@ -408,8 +475,25 @@ export async function runForecastPipeline(
   }
 
   try {
+    pipelineLogger.banner(
+      "runForecastPipeline",
+      "ORACLE PIPELINE: BINARY FORECAST EXECUTION",
+      [
+        `Forecast ID: ${forecastId}`,
+        `Start Layer: ${startFromLayer}`,
+        `Black Swan Enabled: ${String(enableBlackSwan)}`,
+        `Reasoning Model: ${reasoningModel}`,
+        `Research Model: ${webResearchModel}`,
+      ],
+      "info"
+    );
+
     // If resuming from later layer, explicitly reset runtime status/timer.
     if (startFromLayer > 1) {
+      pipelineLogger.warn("runForecastPipeline", "Resuming from intermediate layer", {
+        forecastId,
+        startFromLayer,
+      });
       await updateForecast(forecastId, {
         status: "RUNNING",
         currentLayer: startFromLayer,
@@ -580,10 +664,27 @@ export async function runForecastPipeline(
         },
       },
     });
+
+    pipelineLogger.banner(
+      "runForecastPipeline",
+      "ORACLE PIPELINE: BINARY FORECAST COMPLETED",
+      [
+        `Forecast ID: ${forecastId}`,
+        `Total Tokens: ${totalTokens}`,
+        `Point Estimate: ${(layer5Output.finalDistribution.pointEstimate * 100).toFixed(2)}%`,
+        `Black Swan Path: ${enableBlackSwan ? "enabled" : "skipped"}`,
+      ],
+      "success"
+    );
   } catch (error) {
     // Error already logged by runLayer1/runLayer2/runLayer3/runLayer4
-    console.error(`Pipeline failed for forecast ${forecastId}:`, error);
-
+    pipelineLogger.banner(
+      "runForecastPipeline",
+      "ORACLE PIPELINE: BINARY FORECAST FAILED",
+      [`Forecast ID: ${forecastId}`],
+      "error"
+    );
+    pipelineLogger.error("runForecastPipeline", `Pipeline failed for forecast ${forecastId}`, error);
     // Ensure status is FAILED even if Layers didn't set it
     try {
       await updateForecast(forecastId, {
@@ -594,7 +695,7 @@ export async function runForecastPipeline(
             : "Pipeline failed with unknown error",
       });
     } catch (updateError) {
-      console.error("Failed to update forecast status:", updateError);
+      pipelineLogger.error("runForecastPipeline", "Failed to update forecast status after pipeline failure", updateError);
     }
 
     throw error;
@@ -618,6 +719,19 @@ export async function runMultiOutcomeForecastPipeline(
   const enableBlackSwan = options?.enableBlackSwan ?? true;
 
   try {
+    pipelineLogger.banner(
+      "runMultiOutcomeForecastPipeline",
+      "ORACLE PIPELINE: MULTI-OUTCOME EXECUTION",
+      [
+        `Forecast ID: ${forecastId}`,
+        `Outcomes: ${outcomes.length}`,
+        `Black Swan Enabled: ${String(enableBlackSwan)}`,
+        `Reasoning Model: ${reasoningModel}`,
+        `Research Model: ${webResearchModel}`,
+      ],
+      "info"
+    );
+
     // Update status to RUNNING
     await updateForecast(forecastId, {
       status: "RUNNING",
@@ -745,8 +859,29 @@ export async function runMultiOutcomeForecastPipeline(
       finalDistribution: multiOutcomeFinalDistribution,
     });
 
+    pipelineLogger.banner(
+      "runMultiOutcomeForecastPipeline",
+      "ORACLE PIPELINE: MULTI-OUTCOME COMPLETED",
+      [
+        `Forecast ID: ${forecastId}`,
+        `Total Tokens: ${totalTokens}`,
+        `Entropy Score: ${(layer5Output.finalDistribution.entropyScore ?? 0).toFixed(4)}`,
+      ],
+      "success"
+    );
+
   } catch (error) {
-    console.error(`Multi-outcome pipeline failed for forecast ${forecastId}:`, error);
+    pipelineLogger.banner(
+      "runMultiOutcomeForecastPipeline",
+      "ORACLE PIPELINE: MULTI-OUTCOME FAILED",
+      [`Forecast ID: ${forecastId}`],
+      "error"
+    );
+    pipelineLogger.error(
+      "runMultiOutcomeForecastPipeline",
+      `Multi-outcome pipeline failed for forecast ${forecastId}`,
+      error
+    );
     try {
       await updateForecast(forecastId, {
         status: "FAILED",
@@ -756,7 +891,11 @@ export async function runMultiOutcomeForecastPipeline(
             : "Multi-outcome pipeline failed with unknown error",
       });
     } catch (updateError) {
-      console.error("Failed to update forecast status:", updateError);
+      pipelineLogger.error(
+        "runMultiOutcomeForecastPipeline",
+        "Failed to update forecast status after multi-outcome failure",
+        updateError
+      );
     }
     throw error;
   }

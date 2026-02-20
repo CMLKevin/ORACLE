@@ -17,6 +17,10 @@ import {
   type Layer4Output,
 } from "@/lib/oracle/types";
 import { safeJsonParse } from "@/lib/utils";
+import { createScopedLogger } from "@/lib/oracle/terminal-ui";
+
+const API_DEBUG = process.env.DEBUG_API === "true" || process.env.DEBUG === "true";
+const retryRouteLogger = createScopedLogger({ scope: "API-RETRY", debug: API_DEBUG });
 
 type ValidatedLayerParse<T> = { success: true; data: T } | { success: false; error: string };
 
@@ -72,7 +76,7 @@ async function markForecastFailed(id: string, errorMessage: string): Promise<voi
       },
     });
   } catch (dbError) {
-    console.error(`Failed to update forecast ${id} status to FAILED:`, dbError);
+    retryRouteLogger.error("markForecastFailed", `Failed to update forecast ${id} status to FAILED`, dbError);
   }
 }
 
@@ -101,6 +105,7 @@ export async function POST(
 ) {
   try {
     const { id } = params;
+    retryRouteLogger.banner("POST", "FORECAST RETRY REQUEST RECEIVED", [`Forecast ID: ${id}`], "info");
     const body = await request.json().catch(() => ({}));
     const { resetToLayer } = body as { resetToLayer?: unknown };
 
@@ -149,6 +154,11 @@ export async function POST(
 
     const resolvedResetLayer = (resetToLayer as number | undefined) ?? 0;
     const isMultiOutcome = forecast.questionType === "multi_outcome";
+    retryRouteLogger.info("POST", "Resolved retry parameters", {
+      forecastId: id,
+      resetToLayer: resolvedResetLayer,
+      mode: isMultiOutcome ? "multi_outcome" : "binary",
+    });
 
     // Multi-outcome pipeline does not currently support partial layer resume.
     if (isMultiOutcome && resolvedResetLayer > 0) {
@@ -324,7 +334,7 @@ export async function POST(
         { enableBlackSwan: updatedForecast.enableBlackSwan }
       ).catch(async (error) => {
         const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
-        console.error(`Multi-outcome retry failed for forecast ${id}:`, errorMessage);
+        retryRouteLogger.error("POST", `Multi-outcome retry failed for forecast ${id}`, { errorMessage });
         await markForecastFailed(id, errorMessage);
       });
     } else {
@@ -348,7 +358,7 @@ export async function POST(
         }
       ).catch(async (error) => {
         const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
-        console.error(`Binary retry failed for forecast ${id}:`, errorMessage);
+        retryRouteLogger.error("POST", `Binary retry failed for forecast ${id}`, { errorMessage });
         await markForecastFailed(id, errorMessage);
       });
     }
@@ -366,7 +376,7 @@ export async function POST(
       },
     });
   } catch (error) {
-    console.error("Error retrying forecast:", error);
+    retryRouteLogger.error("POST", "Error retrying forecast", error);
     return NextResponse.json(
       {
         success: false,
@@ -480,7 +490,7 @@ export async function GET(
       },
     });
   } catch (error) {
-    console.error("Error checking retry eligibility:", error);
+    retryRouteLogger.error("GET", "Error checking retry eligibility", error);
     return NextResponse.json(
       {
         success: false,

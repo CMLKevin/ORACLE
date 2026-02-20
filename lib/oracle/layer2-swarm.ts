@@ -33,28 +33,21 @@ import {
   calculateOutcomeDisagreement,
   entropyRatio,
 } from "./probability-utils";
+import { createScopedLogger } from "./terminal-ui";
 
 // ============================================================
 // Debug Logging
 // ============================================================
 
 const DEBUG = process.env.DEBUG_LAYER2 === "true" || process.env.DEBUG === "true";
+const layerLogger = createScopedLogger({ scope: "LAYER2", debug: DEBUG });
 
 function debugLog(context: string, message: string, data?: unknown): void {
-  if (!DEBUG) return;
-  const timestamp = new Date().toISOString();
-  const prefix = `[Layer2:${context}]`;
-  if (data !== undefined) {
-    console.log(`${timestamp} ${prefix} ${message}`, JSON.stringify(data, null, 2));
-  } else {
-    console.log(`${timestamp} ${prefix} ${message}`);
-  }
+  layerLogger.debug(context, message, data);
 }
 
 function debugError(context: string, message: string, error?: unknown): void {
-  const timestamp = new Date().toISOString();
-  const prefix = `[Layer2:${context}:ERROR]`;
-  console.error(`${timestamp} ${prefix} ${message}`, error);
+  layerLogger.error(context, message, error);
 }
 
 // ============================================================

@@ -6,6 +6,10 @@ import {
   getForecastForPipeline,
   type OutcomeDefinition,
 } from "@/lib/oracle/pipeline";
+import { createScopedLogger } from "@/lib/oracle/terminal-ui";
+
+const API_DEBUG = process.env.DEBUG_API === "true" || process.env.DEBUG === "true";
+const runRouteLogger = createScopedLogger({ scope: "API-RUN", debug: API_DEBUG });
 
 /**
  * Safely parse and validate outcomes from JSON string
@@ -16,12 +20,12 @@ function parseOutcomes(outcomesJson: string): OutcomeDefinition[] | null {
 
     // Validate it's an array
     if (!Array.isArray(parsed)) {
-      console.error("Outcomes is not an array");
+      runRouteLogger.error("parseOutcomes", "Outcomes is not an array");
       return null;
     }
 
     if (parsed.length < 2 || parsed.length > 8) {
-      console.error("Invalid outcomes count:", parsed.length);
+      runRouteLogger.error("parseOutcomes", "Invalid outcomes count", { count: parsed.length });
       return null;
     }
 
@@ -39,12 +43,12 @@ function parseOutcomes(outcomesJson: string): OutcomeDefinition[] | null {
         !Number.isInteger(outcome.order) ||
         typeof outcome?.isOther !== "boolean"
       ) {
-        console.error("Invalid outcome structure:", outcome);
+        runRouteLogger.error("parseOutcomes", "Invalid outcome structure", outcome);
         return null;
       }
 
       if (ids.has(outcome.id)) {
-        console.error("Duplicate outcome ID:", outcome.id);
+        runRouteLogger.error("parseOutcomes", "Duplicate outcome ID detected", { outcomeId: outcome.id });
         return null;
       }
       ids.add(outcome.id);
@@ -55,13 +59,13 @@ function parseOutcomes(outcomesJson: string): OutcomeDefinition[] | null {
     }
 
     if (otherCount !== 1) {
-      console.error("Invalid Other outcome count:", otherCount);
+      runRouteLogger.error("parseOutcomes", "Invalid Other outcome count", { otherCount });
       return null;
     }
 
     return parsed as OutcomeDefinition[];
   } catch (error) {
-    console.error("Failed to parse outcomes JSON:", error);
+    runRouteLogger.error("parseOutcomes", "Failed to parse outcomes JSON", error);
     return null;
   }
 }
@@ -79,7 +83,7 @@ async function markForecastFailed(id: string, errorMessage: string): Promise<voi
       },
     });
   } catch (dbError) {
-    console.error(`Failed to update forecast ${id} status to FAILED:`, dbError);
+    runRouteLogger.error("markForecastFailed", `Failed to update forecast ${id} status to FAILED`, dbError);
   }
 }
 
@@ -89,6 +93,7 @@ export async function POST(
 ) {
   try {
     const { id } = params;
+    runRouteLogger.banner("POST", "FORECAST RUN REQUEST RECEIVED", [`Forecast ID: ${id}`], "info");
 
     // Fetch forecast
     const forecast = await getForecastForPipeline(id);
@@ -119,6 +124,11 @@ export async function POST(
 
     // Determine pipeline type based on questionType
     const isMultiOutcome = forecast.questionType === "multi_outcome";
+    runRouteLogger.info("POST", "Dispatching forecast execution mode", {
+      forecastId: id,
+      mode: isMultiOutcome ? "multi_outcome" : "binary",
+      enableBlackSwan: forecast.enableBlackSwan,
+    });
 
     if (isMultiOutcome) {
       if (!forecast.outcomes) {
@@ -161,7 +171,7 @@ export async function POST(
         { enableBlackSwan: forecast.enableBlackSwan }
       ).catch(async (error) => {
         const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
-        console.error(`Multi-outcome pipeline failed for forecast ${id}:`, errorMessage);
+        runRouteLogger.error("POST", `Multi-outcome pipeline failed for forecast ${id}`, { errorMessage });
         await markForecastFailed(id, errorMessage);
       });
     } else {
@@ -176,7 +186,7 @@ export async function POST(
         { enableBlackSwan: forecast.enableBlackSwan }
       ).catch(async (error) => {
         const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
-        console.error(`Pipeline failed for forecast ${id}:`, errorMessage);
+        runRouteLogger.error("POST", `Binary pipeline failed for forecast ${id}`, { errorMessage });
         await markForecastFailed(id, errorMessage);
       });
     }
@@ -188,7 +198,7 @@ export async function POST(
       data: { id, status: "RUNNING", questionType: forecast.questionType || "binary" },
     });
   } catch (error) {
-    console.error("Error starting forecast:", error);
+    runRouteLogger.error("POST", "Error starting forecast", error);
     return NextResponse.json(
       {
         success: false,
@@ -239,7 +249,7 @@ export async function GET(
       },
     });
   } catch (error) {
-    console.error("Error checking forecast status:", error);
+    runRouteLogger.error("GET", "Error checking forecast status", error);
     return NextResponse.json(
       {
         success: false,

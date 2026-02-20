@@ -7,6 +7,7 @@
  */
 
 import { ZodError, ZodIssue } from "zod";
+import { createScopedLogger } from "./terminal-ui";
 
 // ============================================================
 // Configuration
@@ -15,6 +16,8 @@ import { ZodError, ZodIssue } from "zod";
 const LLM_ERROR_LOG_ENABLED = process.env.NODE_ENV !== "test";
 const MAX_CONTENT_PREVIEW_LENGTH = 1000;
 const MAX_SAMPLE_LINES = 20;
+const PARSE_DEBUG = process.env.ORACLE_TRACE_PARSING === "true" || process.env.DEBUG === "true";
+const parseLogger = createScopedLogger({ scope: "LLM-PARSE", debug: PARSE_DEBUG });
 
 // ============================================================
 // Types
@@ -320,31 +323,21 @@ export function logJsonExtractionError(
   };
 
   if (LLM_ERROR_LOG_ENABLED) {
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`[LLM Parse Error] Layer ${context.layer} - ${context.step}`);
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`Timestamp: ${error.timestamp}`);
-    console.error(`Error Type: ${error.errorType}`);
-    console.error(`Model: ${context.model || "unknown"}`);
-    console.error(`Expected Type: ${context.expectedType || "unknown"}`);
-    if (context.forecastId) {
-      console.error(`Forecast ID: ${context.forecastId}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error("Detected Patterns:");
-    for (const pattern of patterns) {
-      console.error(`  - ${pattern.pattern} (confidence: ${pattern.confidence})`);
-      console.error(`    Details: ${JSON.stringify(pattern.details)}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error("Suggestions:");
-    for (const suggestion of error.suggestions) {
-      console.error(`  • ${suggestion}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error("Content Preview:");
-    console.error(error.contentPreview);
-    console.error("═══════════════════════════════════════════════════════════════\n");
+    parseLogger.banner(
+      "logJsonExtractionError",
+      `LLM PARSE ERROR :: LAYER ${context.layer} :: ${context.step}`,
+      [
+        `Timestamp: ${error.timestamp}`,
+        `Type: ${error.errorType}`,
+        `Model: ${context.model || "unknown"}`,
+        `Expected: ${context.expectedType || "unknown"}`,
+        ...(context.forecastId ? [`Forecast: ${context.forecastId}`] : []),
+      ],
+      "error"
+    );
+    parseLogger.error("logJsonExtractionError", "Detected patterns", patterns);
+    parseLogger.error("logJsonExtractionError", "Suggestions", error.suggestions);
+    parseLogger.error("logJsonExtractionError", "Content preview", error.contentPreview);
   }
 
   return error;
@@ -390,49 +383,28 @@ export function logZodValidationError(
   };
 
   if (LLM_ERROR_LOG_ENABLED) {
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`[LLM Validation Error] Layer ${context.layer} - ${context.step}`);
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`Timestamp: ${error.timestamp}`);
-    console.error(`Error Type: ${error.errorType}`);
-    console.error(`Model: ${context.model || "unknown"}`);
-    console.error(`Expected Type: ${context.expectedType || "unknown"}`);
-    if (context.forecastId) {
-      console.error(`Forecast ID: ${context.forecastId}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error(`Total Issues: ${zodError.issues.length}`);
-
-    if (categories.missingFields.length > 0) {
-      console.error(`\nMissing Fields (${categories.missingFields.length}):`);
-      for (const field of categories.missingFields) {
-        console.error(`  ✗ ${field}`);
-      }
-    }
-
-    if (categories.typeMismatches.length > 0) {
-      console.error(`\nType Mismatches (${categories.typeMismatches.length}):`);
-      for (const mismatch of categories.typeMismatches) {
-        console.error(`  ✗ ${mismatch.path}: expected ${mismatch.expected}, got ${mismatch.received}`);
-      }
-    }
-
-    if (categories.otherIssues.length > 0) {
-      console.error(`\nOther Issues (${categories.otherIssues.length}):`);
-      for (const issue of categories.otherIssues) {
-        console.error(`  ✗ ${issue.path}: ${issue.message}`);
-      }
-    }
-
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error("Suggestions:");
-    for (const suggestion of error.suggestions) {
-      console.error(`  • ${suggestion}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
-    console.error("Parsed Data Preview:");
-    console.error(JSON.stringify(parsedData, null, 2).substring(0, 500));
-    console.error("═══════════════════════════════════════════════════════════════\n");
+    parseLogger.banner(
+      "logZodValidationError",
+      `LLM VALIDATION ERROR :: LAYER ${context.layer} :: ${context.step}`,
+      [
+        `Timestamp: ${error.timestamp}`,
+        `Type: ${error.errorType}`,
+        `Model: ${context.model || "unknown"}`,
+        `Expected: ${context.expectedType || "unknown"}`,
+        `Issue Count: ${zodError.issues.length}`,
+        ...(context.forecastId ? [`Forecast: ${context.forecastId}`] : []),
+      ],
+      "error"
+    );
+    parseLogger.error("logZodValidationError", "Missing fields", categories.missingFields);
+    parseLogger.error("logZodValidationError", "Type mismatches", categories.typeMismatches);
+    parseLogger.error("logZodValidationError", "Other issues", categories.otherIssues);
+    parseLogger.error("logZodValidationError", "Suggestions", error.suggestions);
+    parseLogger.error(
+      "logZodValidationError",
+      "Parsed data preview",
+      JSON.stringify(parsedData, null, 2).substring(0, 500)
+    );
   }
 
   return error;
@@ -466,21 +438,20 @@ export function logParseError(
   };
 
   if (LLM_ERROR_LOG_ENABLED) {
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`[LLM Parse Error] Layer ${context.layer} - ${context.step}`);
-    console.error("═══════════════════════════════════════════════════════════════");
-    console.error(`Timestamp: ${parseError.timestamp}`);
-    console.error(`Error: ${error.message}`);
-    console.error(`Model: ${context.model || "unknown"}`);
-    if (context.forecastId) {
-      console.error(`Forecast ID: ${context.forecastId}`);
-    }
-    console.error("───────────────────────────────────────────────────────────────");
+    parseLogger.banner(
+      "logParseError",
+      `LLM PARSE EXCEPTION :: LAYER ${context.layer} :: ${context.step}`,
+      [
+        `Timestamp: ${parseError.timestamp}`,
+        `Error: ${error.message}`,
+        `Model: ${context.model || "unknown"}`,
+        ...(context.forecastId ? [`Forecast: ${context.forecastId}`] : []),
+      ],
+      "error"
+    );
     if (rawContent) {
-      console.error("Content Preview:");
-      console.error(parseError.contentPreview);
+      parseLogger.error("logParseError", "Content preview", parseError.contentPreview);
     }
-    console.error("═══════════════════════════════════════════════════════════════\n");
   }
 
   return parseError;
@@ -527,8 +498,10 @@ export function safeParseWithLogging<T>(
  */
 export function logParseSuccess(context: LLMParseContext, dataType: string): void {
   if (process.env.ORACLE_TRACE_PARSING === "true") {
-    console.log(
-      `[LLM Parse Success] Layer ${context.layer} - ${context.step}: Successfully parsed ${dataType}`
+    parseLogger.debug(
+      "logParseSuccess",
+      `Successfully parsed ${dataType}`,
+      { layer: context.layer, step: context.step }
     );
   }
 }
