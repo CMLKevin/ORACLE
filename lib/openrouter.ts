@@ -65,16 +65,93 @@ function getConfig() {
   };
 }
 
+type ModelProvider = "openai" | "google" | "anthropic" | "other";
+type OutputMode = "json" | "text";
+
+function inferProvider(modelId: string): ModelProvider {
+  if (modelId.startsWith("openai/")) return "openai";
+  if (modelId.startsWith("google/")) return "google";
+  if (modelId.startsWith("anthropic/")) return "anthropic";
+  return "other";
+}
+
+function getProviderJsonInstruction(provider: ModelProvider): string {
+  if (provider === "openai") {
+    return [
+      "JSON mode active (OpenAI).",
+      "Return exactly one valid JSON object.",
+      "No markdown fences, no prose, no comments.",
+    ].join(" ");
+  }
+
+  if (provider === "google") {
+    return [
+      "JSON mode active (Gemini).",
+      "Return exactly one JSON object with double-quoted keys and valid JSON syntax.",
+      "Do not wrap output in markdown fences or explanatory text.",
+    ].join(" ");
+  }
+
+  if (provider === "anthropic") {
+    return [
+      "JSON mode active (Claude).",
+      "Start immediately with '{' and end with '}'.",
+      "Return only JSON with no preface, no markdown, and no trailing explanation.",
+    ].join(" ");
+  }
+
+  return [
+    "JSON mode active.",
+    "Return exactly one valid JSON object only.",
+    "No markdown fences or explanation text.",
+  ].join(" ");
+}
+
+function buildJsonSchema(requiredFields: string[]): Record<string, unknown> {
+  const properties = Object.fromEntries(
+    requiredFields.map((field) => [field, { type: ["string", "number", "boolean", "object", "array", "null"] }])
+  );
+  return {
+    type: "object",
+    properties,
+    required: requiredFields,
+    additionalProperties: true,
+  };
+}
+
+function isUnsupportedStructuredOutputError(message: string): boolean {
+  const lowered = message.toLowerCase();
+  return (
+    lowered.includes("response_format") ||
+    lowered.includes("structured_outputs") ||
+    lowered.includes("json_schema") ||
+    lowered.includes("unsupported parameter")
+  );
+}
+
 export function buildMessages(
   modelType: ModelType,
+  model: string,
   systemPrompt: string,
-  userPrompt: string
+  userPrompt: string,
+  outputMode: OutputMode = "text"
 ): OpenRouterMessage[] {
+  const provider = inferProvider(model);
+  const jsonGuardrail = outputMode === "json" ? getProviderJsonInstruction(provider) : null;
+
   if (modelType === "web_research") {
-    return [{ role: "user", content: userPrompt }];
+    const guardedPrompt = jsonGuardrail
+      ? `<json_mode>${jsonGuardrail}</json_mode>\n\n${userPrompt}`
+      : userPrompt;
+    return [{ role: "user", content: guardedPrompt }];
   }
+
+  const guardedSystemPrompt = jsonGuardrail
+    ? `${systemPrompt}\n\n<json_mode>${jsonGuardrail}</json_mode>`
+    : systemPrompt;
+
   return [
-    { role: "system", content: systemPrompt },
+    { role: "system", content: guardedSystemPrompt },
     { role: "user", content: userPrompt },
   ];
 }
@@ -86,15 +163,26 @@ export interface CallModelParams {
   maxTokens?: number;
   reasoning?: boolean;
   priority?: number;
+  outputMode?: OutputMode;
+  jsonRequiredFields?: string[];
 }
 
 export async function callModel(params: CallModelParams): Promise<ModelCallResult> {
-  const { model, messages, temperature = 0.7, maxTokens = 10000, reasoning = false } = params;
+  const {
+    model,
+    messages,
+    temperature = 0.7,
+    maxTokens = 10000,
+    reasoning = false,
+    outputMode = "text",
+    jsonRequiredFields = [],
+  } = params;
 
   const config = getConfig();
   const oracleConfig = getOracleConfig();
   const timeout = getModelTimeout(model);
   const { maxRetries } = getRetryConfig();
+  let disableNativeStructuredOutput = false;
 
   // Check LLM cache for deterministic calls (temperature = 0)
   if (oracleConfig.enableLLMCache && temperature === 0 && messages.length >= 1) {
@@ -127,6 +215,22 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
         requestBody.reasoning = { effort: "high" };
       }
 
+      if (outputMode === "json" && !disableNativeStructuredOutput) {
+        requestBody.structured_outputs = true;
+        if (jsonRequiredFields.length > 0) {
+          requestBody.response_format = {
+            type: "json_schema",
+            json_schema: {
+              name: "oracle_response",
+              strict: false,
+              schema: buildJsonSchema(jsonRequiredFields),
+            },
+          };
+        } else {
+          requestBody.response_format = { type: "json_object" };
+        }
+      }
+
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeout);
 
@@ -147,13 +251,27 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
       const body = await response.json();
 
       if (!response.ok) {
+        const errorMessage = body?.error?.message || `API error: ${response.status}`;
+
+        if (
+          outputMode === "json" &&
+          !disableNativeStructuredOutput &&
+          isUnsupportedStructuredOutputError(errorMessage)
+        ) {
+          disableNativeStructuredOutput = true;
+          console.warn(
+            `[OpenRouter] Model ${model} rejected structured output params; retrying with prompt-only JSON guardrails`
+          );
+          continue;
+        }
+
         if (isRetryableError(null, response.status)) {
           const delay = getRetryDelayWithJitter(attempt);
           console.log(`[OpenRouter] Retrying (attempt ${attempt + 1}/${maxRetries}) after ${Math.round(delay)}ms - Status: ${response.status}`);
           await sleep(delay);
           continue;
         }
-        throw new Error(body?.error?.message || `API error: ${response.status}`);
+        throw new Error(errorMessage);
       }
 
       const choice = body.choices?.[0];
@@ -197,7 +315,22 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
   throw new Error("Failed after maximum retries");
 }
 
-export async function callWebResearchModel(model: string, prompt: string): Promise<ModelCallResult> {
+export async function callWebResearchModel(
+  model: string,
+  prompt: string,
+  options: {
+    temperature?: number;
+    maxTokens?: number;
+    outputMode?: OutputMode;
+    jsonRequiredFields?: string[];
+  } = {}
+): Promise<ModelCallResult> {
+  const {
+    temperature = 0.2,
+    maxTokens = 10000,
+    outputMode = "json",
+    jsonRequiredFields = [],
+  } = options;
   const oracleConfig = getOracleConfig();
 
   // Check web search cache
@@ -210,8 +343,16 @@ export async function callWebResearchModel(model: string, prompt: string): Promi
     }
   }
 
-  const messages = buildMessages("web_research", "", prompt);
-  const result = await callModel({ model, messages, temperature: 0.3, maxTokens: 10000, reasoning: false });
+  const messages = buildMessages("web_research", model, "", prompt, outputMode);
+  const result = await callModel({
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    reasoning: false,
+    outputMode,
+    jsonRequiredFields,
+  });
 
   // Cache the result
   if (oracleConfig.enableWebSearchCache) {
@@ -226,11 +367,31 @@ export async function callReasoningModel(
   model: string,
   systemPrompt: string,
   userPrompt: string,
-  options: { temperature?: number; maxTokens?: number; reasoning?: boolean } = {}
+  options: {
+    temperature?: number;
+    maxTokens?: number;
+    reasoning?: boolean;
+    outputMode?: OutputMode;
+    jsonRequiredFields?: string[];
+  } = {}
 ): Promise<ModelCallResult> {
-  const { temperature = 0.7, maxTokens = 10000, reasoning = true } = options;
-  const messages = buildMessages("reasoning", systemPrompt, userPrompt);
-  return callModel({ model, messages, temperature, maxTokens, reasoning });
+  const {
+    temperature = 0.2,
+    maxTokens = 10000,
+    reasoning = true,
+    outputMode = "json",
+    jsonRequiredFields = [],
+  } = options;
+  const messages = buildMessages("reasoning", model, systemPrompt, userPrompt, outputMode);
+  return callModel({
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    reasoning,
+    outputMode,
+    jsonRequiredFields,
+  });
 }
 
 export interface ExtractJsonOptions {
@@ -466,6 +627,8 @@ export async function callModelForJson<T>(
         temperature,
         maxTokens,
         reasoning,
+        outputMode: "json",
+        jsonRequiredFields: requiredFields,
       });
 
       totalPromptTokens = result.usage.promptTokens;
