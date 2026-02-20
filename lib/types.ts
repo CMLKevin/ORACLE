@@ -48,6 +48,10 @@ export interface Forecast {
   webResearchModel: string;
   reasoningModel: string;
   enableBlackSwan: boolean;
+  questionType?: "binary" | "multi_outcome";
+  outcomes?: unknown[] | null;
+  outcomeCount?: number;
+  includesOther?: boolean;
   status: ForecastStatus;
   currentLayer: number;
   errorMessage: string | null;

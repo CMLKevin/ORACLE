@@ -20,12 +20,40 @@ import {
   Layer5Output,
   Layer5Error,
   Layer5Step,
+  // Multi-outcome types
+  OutcomeDefinition,
+  QuestionType,
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer2Output,
+  MultiOutcomeLayer3Output,
+  MultiOutcomeLayer4Output,
+  MultiOutcomeLayer5Output,
 } from "./types";
-import { executeLayer1 } from "./layer1-decomposition";
-import { executeLayer2 } from "./layer2-swarm";
-import { executeLayer3 } from "./layer3-debate";
-import { executeLayer4 } from "./layer4-blackswan";
-import { executeLayer5 } from "./layer5-calibration";
+import {
+  executeLayer1,
+  executeMultiOutcomeLayer1,
+  MultiOutcomeLayer1Context,
+} from "./layer1-decomposition";
+import {
+  executeLayer2,
+  executeMultiOutcomeLayer2,
+  MultiOutcomeLayer2Context,
+} from "./layer2-swarm";
+import {
+  executeLayer3,
+  executeMultiOutcomeLayer3,
+  MultiOutcomeLayer3Context,
+} from "./layer3-debate";
+import {
+  executeLayer4,
+  executeMultiOutcomeLayer4,
+  MultiOutcomeLayer4Context,
+} from "./layer4-blackswan";
+import {
+  executeLayer5,
+  executeMultiOutcomeLayer5,
+  MultiOutcomeLayer5Context,
+} from "./layer5-calibration";
 
 // ============================================================
 // Progress Callback Type
@@ -362,50 +390,102 @@ export async function runForecastPipeline(
   resolutionConditions: string,
   webResearchModel: string,
   reasoningModel: string,
-  options?: { enableBlackSwan?: boolean },
+  options?: {
+    enableBlackSwan?: boolean;
+    startFromLayer?: 1 | 2 | 3 | 4 | 5;
+    layer1Output?: Layer1Output;
+    layer2Output?: Layer2Output;
+    layer3Output?: Layer3Output;
+    layer4Output?: Layer4Output | null;
+  },
   onProgress?: ProgressCallback
 ): Promise<void> {
   const enableBlackSwan = options?.enableBlackSwan ?? true;
+  const startFromLayer = options?.startFromLayer ?? 1;
+
+  if (!Number.isInteger(startFromLayer) || startFromLayer < 1 || startFromLayer > 5) {
+    throw new Error(`Invalid startFromLayer: ${startFromLayer}`);
+  }
 
   try {
-    // Run Layer 1: Decomposition & Research
-    const layer1Output = await runLayer1(
-      forecastId,
-      statusQuo,
-      resolutionConditions,
-      webResearchModel,
-      reasoningModel,
-      onProgress
-    );
+    // If resuming from later layer, explicitly reset runtime status/timer.
+    if (startFromLayer > 1) {
+      await updateForecast(forecastId, {
+        status: "RUNNING",
+        currentLayer: startFromLayer,
+        startedAt: new Date(),
+      });
+    }
 
-    // Run Layer 2: Parallel Estimation Swarm
-    const layer2Output = await runLayer2(
-      forecastId,
-      layer1Output,
-      reasoningModel,
-      onProgress
-    );
-
-    // Run Layer 3: Adversarial Debate
-    const layer3Output = await runLayer3(
-      forecastId,
-      layer1Output,
-      layer2Output,
-      reasoningModel,
-      onProgress
-    );
-
-    // Run Layer 4: Black Swan Detection (optional)
-    let layer4Output: Layer4Output | null = null;
-    if (enableBlackSwan) {
-      layer4Output = await runLayer4(
+    // Run Layer 1: Decomposition & Research (or reuse cached output)
+    let layer1Output: Layer1Output;
+    if (startFromLayer <= 1) {
+      layer1Output = await runLayer1(
         forecastId,
-        layer1Output,
-        layer3Output,
+        statusQuo,
+        resolutionConditions,
         webResearchModel,
         reasoningModel,
         onProgress
       );
+    } else {
+      if (!options?.layer1Output) {
+        throw new Error("Layer 1 output is required when resuming from layer 2 or later");
+      }
+      layer1Output = options.layer1Output;
+    }
+
+    // Run Layer 2: Parallel Estimation Swarm (or reuse cached output)
+    let layer2Output: Layer2Output;
+    if (startFromLayer <= 2) {
+      layer2Output = await runLayer2(
+        forecastId,
+        layer1Output,
+        reasoningModel,
+        onProgress
+      );
+    } else {
+      if (!options?.layer2Output) {
+        throw new Error("Layer 2 output is required when resuming from layer 3 or later");
+      }
+      layer2Output = options.layer2Output;
+    }
+
+    // Run Layer 3: Adversarial Debate (or reuse cached output)
+    let layer3Output: Layer3Output;
+    if (startFromLayer <= 3) {
+      layer3Output = await runLayer3(
+        forecastId,
+        layer1Output,
+        layer2Output,
+        reasoningModel,
+        onProgress
+      );
+    } else {
+      if (!options?.layer3Output) {
+        throw new Error("Layer 3 output is required when resuming from layer 4 or later");
+      }
+      layer3Output = options.layer3Output;
+    }
+
+    // Run Layer 4: Black Swan Detection (optional, or reuse cached output)
+    let layer4Output: Layer4Output | null = null;
+    if (enableBlackSwan) {
+      if (startFromLayer <= 4) {
+        layer4Output = await runLayer4(
+          forecastId,
+          layer1Output,
+          layer3Output,
+          webResearchModel,
+          reasoningModel,
+          onProgress
+        );
+      } else {
+        if (!options?.layer4Output) {
+          throw new Error("Layer 4 output is required when resuming from layer 5 with black swan enabled");
+        }
+        layer4Output = options.layer4Output;
+      }
     }
 
     // Run Layer 5: Calibration & Distribution Synthesis
@@ -522,6 +602,167 @@ export async function runForecastPipeline(
 }
 
 // ============================================================
+// Multi-Outcome Pipeline (Layers 1-5)
+// ============================================================
+
+export async function runMultiOutcomeForecastPipeline(
+  forecastId: string,
+  statusQuo: string,
+  resolutionConditions: string,
+  webResearchModel: string,
+  reasoningModel: string,
+  outcomes: OutcomeDefinition[],
+  options?: { enableBlackSwan?: boolean },
+  onProgress?: ProgressCallback
+): Promise<void> {
+  const enableBlackSwan = options?.enableBlackSwan ?? true;
+
+  try {
+    // Update status to RUNNING
+    await updateForecast(forecastId, {
+      status: "RUNNING",
+      currentLayer: 1,
+      startedAt: new Date(),
+    });
+
+    // Run Layer 1: Multi-Outcome Decomposition
+    onProgress?.(1, "research_planning", "Starting multi-outcome research...");
+    const layer1Ctx: MultiOutcomeLayer1Context = {
+      statusQuo,
+      resolutionConditions,
+      outcomes,
+      webResearchModel,
+      reasoningModel,
+      onProgress: (stage, message) => onProgress?.(1, "research_round" as Layer1Step, message),
+    };
+    const layer1Output = await executeMultiOutcomeLayer1(layer1Ctx);
+    await updateForecast(forecastId, {
+      decomposition: layer1Output as unknown as Layer1Output,
+      currentLayer: 1,
+    });
+
+    // Run Layer 2: Multi-Outcome Swarm
+    onProgress?.(2, "swarm_start", "Starting multi-outcome swarm estimation...");
+    await updateForecast(forecastId, { currentLayer: 2 });
+    const layer2Ctx: MultiOutcomeLayer2Context = {
+      reasoningModel,
+      outcomes,
+      onProgress: (stage, message) => onProgress?.(2, "agent_estimation" as Layer2Step, message),
+    };
+    const layer2Output = await executeMultiOutcomeLayer2(layer2Ctx, layer1Output);
+    await updateForecast(forecastId, {
+      swarmEstimates: layer2Output as unknown as Layer2Output,
+      currentLayer: 2,
+    });
+
+    // Run Layer 3: Pairwise Debate
+    onProgress?.(3, "debate_start", "Starting pairwise debates...");
+    await updateForecast(forecastId, { currentLayer: 3 });
+    const layer3Ctx: MultiOutcomeLayer3Context = {
+      reasoningModel,
+      outcomes,
+      onProgress: (stage, message) => onProgress?.(3, "debate_start" as Layer3Step, message),
+    };
+    const layer3Output = await executeMultiOutcomeLayer3(layer3Ctx, layer1Output, layer2Output);
+    await updateForecast(forecastId, {
+      debateTranscript: layer3Output as unknown as Layer3Output,
+      currentLayer: 3,
+    });
+
+    // Run Layer 4: Black Swan (optional)
+    let layer4Output: MultiOutcomeLayer4Output | null = null;
+    if (enableBlackSwan) {
+      onProgress?.(4, "scenario_generation", "Analyzing black swan scenarios...");
+      await updateForecast(forecastId, { currentLayer: 4 });
+      const layer4Ctx: MultiOutcomeLayer4Context = {
+        forecastId,
+        webResearchModel,
+        reasoningModel,
+        outcomes,
+        onProgress: (stage, message) => onProgress?.(4, "scenario_generation" as Layer4Step, message),
+      };
+      layer4Output = await executeMultiOutcomeLayer4(
+        layer4Ctx,
+        layer1Output,
+        layer3Output
+      );
+      await updateForecast(forecastId, {
+        blackSwans: layer4Output as unknown as Layer4Output,
+        currentLayer: 4,
+      });
+    }
+
+    // Run Layer 5: Dirichlet Calibration
+    onProgress?.(5, "calibration_start", "Running Dirichlet calibration...");
+    await updateForecast(forecastId, { currentLayer: 5 });
+    const layer5Ctx: MultiOutcomeLayer5Context = {
+      forecastId,
+      reasoningModel,
+      outcomes,
+      onProgress: (stage, message) => onProgress?.(5, "calibration_start" as Layer5Step, message),
+    };
+    const layer5Output = await executeMultiOutcomeLayer5(
+      layer5Ctx,
+      layer1Output,
+      layer3Output,
+      layer4Output
+    );
+    await updateForecast(forecastId, {
+      calibration: layer5Output as unknown as Layer5Output,
+      currentLayer: 5,
+    });
+
+    // Calculate total tokens (multi-outcome layers have different metadata structures)
+    const totalTokens =
+      (layer1Output.researchMetadata?.tokensUsed || 0) +
+      (layer2Output.metadata?.tokensUsed || 0) +
+      (layer3Output.metadata?.tokensUsed || 0) +
+      (layer4Output?.metadata?.tokensUsed || 0) +
+      (layer5Output.metadata?.synthesisTokensUsed || 0);
+
+    // Build multi-outcome final distribution
+    const multiOutcomeFinalDistribution = {
+      questionType: "multi_outcome" as QuestionType,
+      outcomes: outcomes.map((o) => o.id),
+      distribution: layer5Output.finalDistribution.outcomes.map((p) => ({
+        outcomeId: p.outcomeId,
+        probability: p.probability,
+        confidence: p.confidence,
+      })),
+      confidenceIntervals: layer5Output.outcomeIntervals,
+      dirichletParams: layer5Output.dirichletParams,
+      calibrationMetrics: layer5Output.calibrationMetrics,
+      layerProgression: layer5Output.layerProgression,
+      synthesis: layer5Output.synthesis,
+      entropyScore: layer5Output.finalDistribution.entropyScore,
+    };
+
+    // Update final status
+    await updateForecast(forecastId, {
+      status: "COMPLETED",
+      completedAt: new Date(),
+      totalTokensUsed: totalTokens,
+      finalDistribution: multiOutcomeFinalDistribution,
+    });
+
+  } catch (error) {
+    console.error(`Multi-outcome pipeline failed for forecast ${forecastId}:`, error);
+    try {
+      await updateForecast(forecastId, {
+        status: "FAILED",
+        errorMessage:
+          error instanceof Error
+            ? `Multi-outcome pipeline failed: ${error.message}`
+            : "Multi-outcome pipeline failed with unknown error",
+      });
+    } catch (updateError) {
+      console.error("Failed to update forecast status:", updateError);
+    }
+    throw error;
+  }
+}
+
+// ============================================================
 // Get Forecast Data Helper
 // ============================================================
 
@@ -533,6 +774,8 @@ export async function getForecastForPipeline(forecastId: string): Promise<{
   reasoningModel: string;
   enableBlackSwan: boolean;
   status: string;
+  questionType?: string;
+  outcomes?: string;
 } | null> {
   const forecast = await db.forecast.findUnique({
     where: { id: forecastId },
@@ -544,10 +787,19 @@ export async function getForecastForPipeline(forecastId: string): Promise<{
       reasoningModel: true,
       enableBlackSwan: true,
       status: true,
+      questionType: true,
+      outcomes: true,
     },
   });
 
-  return forecast;
+  if (!forecast) return null;
+
+  // Convert Prisma's null values to undefined for optional fields
+  return {
+    ...forecast,
+    questionType: forecast.questionType ?? undefined,
+    outcomes: forecast.outcomes ?? undefined,
+  };
 }
 
 // ============================================================
@@ -555,4 +807,12 @@ export async function getForecastForPipeline(forecastId: string): Promise<{
 // ============================================================
 
 export type { Layer1Output, Layer2Output, Layer3Output, Layer4Output, Layer5Output };
+export type {
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer2Output,
+  MultiOutcomeLayer3Output,
+  MultiOutcomeLayer4Output,
+  MultiOutcomeLayer5Output,
+  OutcomeDefinition,
+};
 export { Layer1Error, Layer2Error, Layer3Error, Layer4Error, Layer5Error };

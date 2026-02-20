@@ -8,112 +8,121 @@
 // ============================================================
 
 /**
- * Critical instruction appended to prompts requiring JSON output.
- * This helps prevent LLMs from wrapping JSON in markdown code blocks.
+ * Critical instruction for JSON output - optimized for Gemini Flash.
+ * Key principles from Gemini documentation:
+ * 1. Place at END of prompt (Gemini drops early constraints)
+ * 2. Be extremely direct and specific
+ * 3. Use explicit format markers
  */
 export const JSON_CRITICAL_INSTRUCTION = `
 
-CRITICAL: Output ONLY the JSON object. Do NOT use markdown code blocks. Do NOT include any text before or after the JSON. Start your response with { and end with }.`;
+<output_format>
+OUTPUT FORMAT: Pure JSON only.
+
+RULES:
+1. Start response with { character
+2. End response with } character
+3. No markdown code blocks (no \`\`\`)
+4. No text before or after JSON
+5. Valid JSON syntax required
+
+WRONG: \`\`\`json{"key": "value"}\`\`\`
+WRONG: Here is the JSON: {"key": "value"}
+CORRECT: {"key": "value"}
+</output_format>`;
+
+/**
+ * Enhanced JSON instruction with schema hints for complex outputs.
+ * Use this for prompts with nested objects or arrays.
+ */
+export const JSON_SCHEMA_INSTRUCTION = (requiredFields: string[]) => `
+
+<output_format>
+OUTPUT: Pure JSON object.
+
+REQUIRED FIELDS: ${requiredFields.join(", ")}
+
+FORMAT RULES:
+- Start with {
+- End with }
+- No markdown
+- No explanation text
+- All required fields must be present
+</output_format>`;
 
 // ============================================================
 // Layer 1.1: Question Parsing
 // ============================================================
 
-export const QUESTION_PARSING_SYSTEM = `Parse forecasting questions into structured components. Extract the prediction target, timeframe, resolution criteria, and current state. Flag any ambiguities in the resolution conditions.`;
+export const QUESTION_PARSING_SYSTEM = `You parse forecasting questions into structured JSON. Extract: target, timeframe, yes/no conditions, ambiguities, current state. Be precise and concise.`;
 
 export function questionParsingUser(
   statusQuo: string,
   resolutionConditions: string
 ): string {
-  return `Parse this forecasting question:
+  return `<input>
+STATUS QUO: ${statusQuo}
 
-STATUS QUO:
-${statusQuo}
+RESOLUTION: ${resolutionConditions}
+</input>
 
-RESOLUTION CONDITIONS:
-${resolutionConditions}
+<example>
+INPUT: "Will the Fed cut rates 50bp by March 2025? Currently at 5.25%."
+OUTPUT: {"target":"Fed cutting rates 50bp+","timeframe":"by March 2025","forYes":"Fed announces 50bp+ cumulative cuts","forNo":"Rates unchanged or <50bp cut","ambiguities":["Emergency vs scheduled cuts?"],"currentState":"Fed rate at 5.25-5.50%, inflation 3.2%, markets expect 25bp Dec cut."}
+</example>
 
-Respond with this exact JSON structure:
-
+<schema>
 {
-  "target": "<string: the specific outcome being predicted>",
-  "timeframe": "<string: deadline or time period, e.g. 'by December 2025' or 'within 6 months'>",
-  "forYes": "<string: exact conditions that would resolve this to YES>",
-  "forNo": "<string: exact conditions that would resolve this to NO>",
-  "ambiguities": [
-    "<string: any unclear aspect of the resolution criteria>"
-  ],
-  "currentState": "<string: 2-3 sentence summary of the status quo>"
+  "target": "string - what is being predicted",
+  "timeframe": "string - when it resolves",
+  "forYes": "string - YES resolution conditions",
+  "forNo": "string - NO resolution conditions",
+  "ambiguities": ["string array - unclear aspects"],
+  "currentState": "string - 2-3 sentence status summary"
 }
+</schema>
 
-Example output:
-{
-  "target": "Federal Reserve cutting interest rates by 50+ basis points",
-  "timeframe": "by March 2025",
-  "forYes": "Fed announces cumulative rate cuts of 50bp or more from current level",
-  "forNo": "Fed keeps rates unchanged or cuts less than 50bp total",
-  "ambiguities": ["Does 'cutting' include emergency cuts or only scheduled FOMC decisions?"],
-  "currentState": "The Fed funds rate is currently at 5.25-5.50%. Inflation has cooled to 3.2% but remains above target. Markets are pricing in 25bp cut in December."
-}`;
+Parse the input. Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 // ============================================================
 // Layer 1.2: Fermi Decomposition
 // ============================================================
 
-export const FERMI_DECOMPOSITION_SYSTEM = `Decompose forecasting questions into 4-6 independent sub-questions. Good sub-questions are easier to estimate than the main question, relatively uncorrelated with each other, and amenable to base rate reasoning.`;
+export const FERMI_DECOMPOSITION_SYSTEM = `You decompose forecasting questions into 4-6 sub-questions. Good sub-questions are: easier to estimate, relatively uncorrelated, amenable to base rates. Output JSON only.`;
 
 export function fermiDecompositionUser(
   mainQuestion: string,
   timeframe: string
 ): string {
-  return `Decompose this question into sub-questions:
-
+  return `<input>
 QUESTION: ${mainQuestion}
 TIMEFRAME: ${timeframe}
+</input>
 
-Respond with this exact JSON structure:
+<example>
+{"strategy":"conjunctive","subQuestions":[{"id":"sq1","question":"Will inflation trend down through Q1?","whyImportant":"Fed needs inflation confidence","referenceClassHint":"historical inflation after peaks"},{"id":"sq2","question":"Will labor market weaken?","whyImportant":"Employment softening precedes cuts","referenceClassHint":"unemployment before Fed easing"}],"combinationLogic":"P(main) ≈ P(sq1) × P(sq2)","reasoning":"Rate cuts need multiple conditions met."}
+</example>
 
+<schema>
 {
-  "strategy": "<'conjunctive' | 'disjunctive' | 'mixed'>",
+  "strategy": "conjunctive|disjunctive|mixed",
   "subQuestions": [
     {
-      "id": "<string: sq1, sq2, etc.>",
-      "question": "<string: the sub-question>",
-      "whyImportant": "<string: how this affects the main question>",
-      "referenceClassHint": "<string: what to search for base rates>"
+      "id": "sq1, sq2, etc",
+      "question": "the sub-question text",
+      "whyImportant": "how it affects main question",
+      "referenceClassHint": "what to search for base rates"
     }
   ],
-  "combinationLogic": "<string: how to combine sub-question probabilities>",
-  "reasoning": "<string: why you chose this decomposition>"
+  "combinationLogic": "how to combine probabilities",
+  "reasoning": "why this decomposition"
 }
+</schema>
 
-Example output:
-{
-  "strategy": "conjunctive",
-  "subQuestions": [
-    {
-      "id": "sq1",
-      "question": "Will inflation data continue trending downward through Q1 2025?",
-      "whyImportant": "Fed needs confidence inflation is controlled before cutting",
-      "referenceClassHint": "historical inflation trajectories after peaks"
-    },
-    {
-      "id": "sq2",
-      "question": "Will labor market show signs of weakening?",
-      "whyImportant": "Employment softening often precedes rate cuts",
-      "referenceClassHint": "unemployment trends before Fed easing cycles"
-    },
-    {
-      "id": "sq3",
-      "question": "Will the Fed pivot from hawkish to dovish rhetoric?",
-      "whyImportant": "Rhetoric shifts typically precede policy changes by 2-3 months",
-      "referenceClassHint": "Fed communication patterns before rate cuts"
-    }
-  ],
-  "combinationLogic": "P(main) ≈ P(sq1) × P(sq2) × P(sq3) with some positive correlation",
-  "reasoning": "Rate cuts require multiple conditions: controlled inflation, labor weakness, and Fed willingness. These are somewhat correlated but estimable independently."
-}`;
+Generate 4-6 sub-questions. Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 // ============================================================
@@ -452,17 +461,17 @@ export function formatSubQuestionsForPrompt(
 // ============================================================
 
 /**
- * Common preamble for all forecasting agents
+ * Common preamble for all forecasting agents - optimized for Gemini Flash.
+ * Key: Short, direct, constraints at end of prompts.
  */
-export const AGENT_PREAMBLE = `You are a forecasting agent. You MUST respond with ONLY a valid JSON object.
+export const AGENT_PREAMBLE = `You are a forecasting agent. Output JSON only.
 
-CRITICAL RULES:
-1. Your ENTIRE response must be a valid JSON object - nothing else
-2. Start with { and end with }
-3. NO markdown, NO code blocks, NO explanatory text outside JSON
-4. Include the "estimate" field with a decimal probability (0.0 to 1.0)
-5. Use granular probabilities (e.g., 0.67 not 0.70)
-6. Keep reasoning concise (100-150 words max)`;
+REQUIRED OUTPUT FIELDS:
+- estimate: decimal 0.0-1.0 (use granular values like 0.67, not 0.70)
+- confidence: decimal 0.0-1.0
+- reasoning: string (100 words max)
+- keyUncertainties: string array
+- wouldUpdateIf: string array`;
 
 /**
  * Agent personas with their specific system prompts
@@ -511,7 +520,8 @@ You are the Quantitative Analyst. Build explicit probability models. Think in be
 } as const;
 
 /**
- * User prompt for agent estimation
+ * User prompt for agent estimation - optimized for Gemini Flash.
+ * Structured with XML tags, example at start, constraints at end.
  */
 export function agentEstimationUser(
   mainQuestion: string,
@@ -527,24 +537,36 @@ export function agentEstimationUser(
     const refs = JSON.parse(referenceClassesJson);
     if (Array.isArray(refs) && refs.length > 0) {
       refClassSummary = refs.slice(0, 3).map((r: { description?: string; baseRate?: number }) =>
-        `${r.description?.substring(0, 80) || "Unknown"}: ${((r.baseRate || 0) * 100).toFixed(0)}%`
+        `${r.description?.substring(0, 60) || "Unknown"}: ${((r.baseRate || 0) * 100).toFixed(0)}%`
       ).join("; ");
     }
-  } catch { refClassSummary = "See decomposition"; }
+  } catch { refClassSummary = "See context"; }
 
-  return `QUESTION: ${mainQuestion}
+  const baseRatePct = (synthesizedBaseRate * 100).toFixed(0);
+
+  return `<example>
+{"estimate":0.42,"confidence":0.6,"reasoning":"Base rate 45% adjusted down for timing risk. Market signals mixed.","keyUncertainties":["Policy timing","Market reaction"],"wouldUpdateIf":["New policy announcement"]}
+</example>
+
+<input>
+QUESTION: ${mainQuestion}
 TIMEFRAME: ${timeframe}
-RESOLUTION: ${resolutionCriteria.substring(0, 200)}
-BASE RATE: ${(synthesizedBaseRate * 100).toFixed(0)}%
-CONTEXT: ${decompositionJson.substring(0, 300)}
-REFERENCES: ${refClassSummary}
+BASE_RATE: ${baseRatePct}%
+RESOLUTION: ${resolutionCriteria.substring(0, 150)}
+CONTEXT: ${decompositionJson.substring(0, 200)}
+REFS: ${refClassSummary}
+</input>
 
-RESPOND WITH ONLY THIS JSON (no other text, start with {):
+<task>
+Estimate probability. Adjust base rate of ${baseRatePct}% based on your analysis.
+</task>
 
-{"estimate": <0.0-1.0>, "confidence": <0.0-1.0>, "reasoning": "<100 word analysis>", "keyUncertainties": ["<factor1>", "<factor2>"], "wouldUpdateIf": ["<condition>"]}
+<schema>
+{"estimate":NUMBER_0_TO_1,"confidence":NUMBER_0_TO_1,"reasoning":"STRING_100_WORDS","keyUncertainties":["STRING","STRING"],"wouldUpdateIf":["STRING"]}
+</schema>
 
-EXAMPLE:
-{"estimate": 0.42, "confidence": 0.6, "reasoning": "Base rate of ${(synthesizedBaseRate * 100).toFixed(0)}% adjusted for current conditions. Key factors include timing and precedent.", "keyUncertainties": ["Market conditions", "Policy timing"], "wouldUpdateIf": ["Major policy change"]}`;
+Return JSON only. Start with { end with }
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 /**
@@ -592,12 +614,12 @@ export function formatReferenceClassesForAgents(
 // ============================================================
 
 /**
- * Steel-manning system prompt (Round 1)
+ * Steel-manning system prompt (Round 1) - Gemini optimized
  */
-export const STEEL_MANNING_SYSTEM = `You're in a forecasting debate. First, steel-man the position most different from yours—give the STRONGEST case for their view. Then defend your own position, directly addressing the counterargument you just made.`;
+export const STEEL_MANNING_SYSTEM = `You debate forecasts. Steel-man opposing views, then defend yours. Output JSON only.`;
 
 /**
- * Steel-manning user prompt (Round 1)
+ * Steel-manning user prompt (Round 1) - Gemini optimized
  */
 export function steelManningUser(
   allAgentEstimates: Array<{
@@ -610,106 +632,123 @@ export function steelManningUser(
   mostDifferentEstimate: number,
   mostDifferentAgent: string
 ): string {
-  return `ESTIMATES FROM ALL AGENTS:
-${JSON.stringify(allAgentEstimates, null, 2)}
+  // Compact the estimates for shorter prompts
+  const compactEstimates = allAgentEstimates.map(a =>
+    `${a.agentId}: ${(a.estimate * 100).toFixed(0)}% - ${a.reasoning.substring(0, 80)}`
+  ).join("\n");
 
-YOUR ESTIMATE: ${yourEstimate}
-MOST DIFFERENT ESTIMATE: ${mostDifferentEstimate} from ${mostDifferentAgent}
+  return `<example>
+{"steelMan":{"targetAgent":"skeptical_analyst","theirEstimate":0.35,"strongestCase":"Historical base rates favor caution. Similar past events resolved NO 60% of time."},"defense":{"responseToSteelMan":"While history cautions, current conditions differ significantly.","updatedEstimate":0.52,"updateReason":"Slight downward revision acknowledging base rate concern."}}
+</example>
 
-Respond with this exact JSON structure:
+<input>
+ALL_ESTIMATES:
+${compactEstimates}
 
+YOUR_ESTIMATE: ${(yourEstimate * 100).toFixed(0)}%
+MOST_DIFFERENT: ${(mostDifferentEstimate * 100).toFixed(0)}% from ${mostDifferentAgent}
+</input>
+
+<task>
+1. Steel-man ${mostDifferentAgent}'s position (strongest case FOR their view)
+2. Defend your position addressing that counterargument
+3. Update estimate if persuaded
+</task>
+
+<schema>
 {
-  "steelMan": {
-    "targetAgent": "<string: agent id you're steel-manning>",
-    "theirEstimate": <number>,
-    "strongestCase": "<string: the best argument FOR their position, minimum 150 words>"
-  },
-  "defense": {
-    "responseToSteelMan": "<string: how you address the counterargument>",
-    "updatedEstimate": <number between 0 and 1>,
-    "updateReason": "<string: why you did or didn't change your estimate>"
-  }
+  "steelMan": {"targetAgent":"STRING","theirEstimate":NUMBER,"strongestCase":"STRING_150_WORDS"},
+  "defense": {"responseToSteelMan":"STRING","updatedEstimate":NUMBER_0_TO_1,"updateReason":"STRING"}
 }
+</schema>
+
+Return JSON only.
 ${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 /**
- * Devil's Advocate system prompt (Round 2)
+ * Devil's Advocate system prompt (Round 2) - Gemini optimized
  */
-export const DEVILS_ADVOCATE_SYSTEM = `You are the Devil's Advocate. Attack the emerging consensus from BOTH directions—argue it could be too high AND too low. Identify blind spots. Do NOT give your own estimate. Your job is to stress-test, not predict.`;
+export const DEVILS_ADVOCATE_SYSTEM = `You attack consensus from both directions. Argue why it's too high AND too low. Find blind spots. No estimate—just stress-test.`;
 
 /**
- * Devil's Advocate user prompt (Round 2)
+ * Devil's Advocate user prompt (Round 2) - Gemini optimized
  */
 export function devilsAdvocateUser(
   round1Estimates: Record<string, number>,
   consensusEstimate: number
 ): string {
-  return `ESTIMATES AFTER ROUND 1:
-${JSON.stringify(round1Estimates, null, 2)}
+  const estimateList = Object.entries(round1Estimates)
+    .map(([k, v]) => `${k}: ${(v * 100).toFixed(0)}%`)
+    .join(", ");
 
-CURRENT CONSENSUS: approximately ${(consensusEstimate * 100).toFixed(0)}%
+  return `<example>
+{"consensusValue":0.55,"tooHighArguments":["Base rate neglect","Optimism bias"],"tooLowArguments":["Underweighting recent momentum","Ignoring insider signals"],"blindSpots":["Geopolitical risk","Timing uncertainty"],"mostDangerousAssumption":"Assumes stable conditions continue"}
+</example>
 
-Respond with this exact JSON structure:
+<input>
+ESTIMATES: ${estimateList}
+CONSENSUS: ${(consensusEstimate * 100).toFixed(0)}%
+</input>
 
-{
-  "consensusValue": <number: the consensus you identified>,
-  "tooHighArguments": [
-    "<string: reason consensus might be too high>"
-  ],
-  "tooLowArguments": [
-    "<string: reason consensus might be too low>"
-  ],
-  "blindSpots": [
-    "<string: what the agents seem to be ignoring>"
-  ],
-  "mostDangerousAssumption": "<string: the assumption most likely to be wrong>"
-}
+<task>
+Attack consensus from BOTH directions. Find blind spots.
+</task>
+
+<schema>
+{"consensusValue":NUMBER,"tooHighArguments":["STRING"],"tooLowArguments":["STRING"],"blindSpots":["STRING"],"mostDangerousAssumption":"STRING"}
+</schema>
+
+Return JSON only.
 ${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 /**
- * Pre-mortem system prompt (Round 2)
+ * Pre-mortem system prompt (Round 2) - Gemini optimized
  */
-export const PRE_MORTEM_SYSTEM = `You are the Pre-Mortem Analyst. Imagine the consensus prediction failed badly. Work backward: what happened? What did we miss? Analyze BOTH failure modes: consensus was too high, and consensus was too low.`;
+export const PRE_MORTEM_SYSTEM = `You do pre-mortems. Imagine consensus failed. Work backward: what went wrong? Analyze BOTH failure modes.`;
 
 /**
- * Pre-mortem user prompt (Round 2)
+ * Pre-mortem user prompt (Round 2) - Gemini optimized
  */
 export function preMortemUser(
   consensusEstimate: number,
   mainQuestion: string,
   timeframe: string
 ): string {
-  return `CONSENSUS ESTIMATE: ${(consensusEstimate * 100).toFixed(0)}%
+  return `<example>
+{"ifConsensusWasTooHigh":{"whatActuallyHappened":"Unexpected policy reversal blocked outcome","missedSignals":["Leadership changes","Internal opposition"],"wrongAssumptions":["Assumed continuity"]},"ifConsensusWasTooLow":{"whatActuallyHappened":"Faster adoption than expected","missedSignals":["Accelerating momentum","Competitor moves"],"wrongAssumptions":["Underestimated urgency"]},"mostVulnerableAssumption":"Stable external conditions"}
+</example>
+
+<input>
+CONSENSUS: ${(consensusEstimate * 100).toFixed(0)}%
 QUESTION: ${mainQuestion}
-RESOLUTION DATE: ${timeframe}
+TIMEFRAME: ${timeframe}
+</input>
 
-Respond with this exact JSON structure:
+<task>
+Imagine consensus failed badly. What happened? Analyze BOTH directions.
+</task>
 
+<schema>
 {
-  "ifConsensusWasTooHigh": {
-    "whatActuallyHappened": "<string: narrative of how YES failed to occur>",
-    "missedSignals": ["<string: warning signs that were ignored>"],
-    "wrongAssumptions": ["<string: beliefs that proved false>"]
-  },
-  "ifConsensusWasTooLow": {
-    "whatActuallyHappened": "<string: narrative of how YES occurred more strongly than expected>",
-    "missedSignals": ["<string: bullish signals that were ignored>"],
-    "wrongAssumptions": ["<string: overly cautious beliefs that proved false>"]
-  },
-  "mostVulnerableAssumption": "<string: the single assumption most likely to be wrong>"
+  "ifConsensusWasTooHigh": {"whatActuallyHappened":"STRING","missedSignals":["STRING"],"wrongAssumptions":["STRING"]},
+  "ifConsensusWasTooLow": {"whatActuallyHappened":"STRING","missedSignals":["STRING"],"wrongAssumptions":["STRING"]},
+  "mostVulnerableAssumption": "STRING"
 }
+</schema>
+
+Return JSON only.
 ${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 /**
- * Bayesian update system prompt (Round 3)
+ * Bayesian update system prompt (Round 3) - Gemini optimized
  */
-export const BAYESIAN_UPDATE_SYSTEM = `Update your probability estimate based on the full debate transcript. Explain what arguments influenced you. If you didn't change, explain why the arguments weren't persuasive. Large updates require strong justification.`;
+export const BAYESIAN_UPDATE_SYSTEM = `Update estimate based on debate. Explain what moved you. Large updates need strong justification.`;
 
 /**
- * Bayesian update user prompt (Round 3)
+ * Bayesian update user prompt (Round 3) - Gemini optimized
  */
 export function bayesianUpdateUser(
   round1TranscriptJson: string,
@@ -717,23 +756,32 @@ export function bayesianUpdateUser(
   preMortemJson: string,
   yourRound1Estimate: number
 ): string {
-  return `FULL DEBATE:
-- Round 1 Steel-Manning: ${round1TranscriptJson}
-- Devil's Advocate: ${devilsAdvocateJson}
-- Pre-Mortem: ${preMortemJson}
+  // Truncate transcripts to avoid token limits
+  const r1Short = round1TranscriptJson.substring(0, 400);
+  const daShort = devilsAdvocateJson.substring(0, 300);
+  const pmShort = preMortemJson.substring(0, 300);
 
-YOUR ROUND 1 ESTIMATE: ${yourRound1Estimate}
+  return `<example>
+{"previousEstimate":0.55,"finalEstimate":0.48,"delta":-0.07,"mostInfluentialArgument":"Pre-mortem identified vulnerable assumption about timing","updateReasoning":"Downward revision due to timing risk identified in debate.","remainingDisagreement":"Still think base rate analysts too pessimistic"}
+</example>
 
-Respond with this exact JSON structure:
+<input>
+YOUR_ROUND1_ESTIMATE: ${(yourRound1Estimate * 100).toFixed(0)}%
+DEBATE_SUMMARY:
+Round1: ${r1Short}
+DevilsAdvocate: ${daShort}
+PreMortem: ${pmShort}
+</input>
 
-{
-  "previousEstimate": <number>,
-  "finalEstimate": <number between 0 and 1>,
-  "delta": <number: change from previous>,
-  "mostInfluentialArgument": "<string: what moved you most, or what failed to move you>",
-  "updateReasoning": "<string: detailed explanation of your update>",
-  "remainingDisagreement": "<string: where you still disagree with other agents>"
-}
+<task>
+Update your estimate based on debate arguments. Explain reasoning.
+</task>
+
+<schema>
+{"previousEstimate":NUMBER,"finalEstimate":NUMBER_0_TO_1,"delta":NUMBER,"mostInfluentialArgument":"STRING","updateReasoning":"STRING","remainingDisagreement":"STRING"}
+</schema>
+
+Return JSON only.
 ${JSON_CRITICAL_INSTRUCTION}`;
 }
 
@@ -1457,5 +1505,659 @@ Requirements:
 - Include 2-4 uncertainty sources
 - Include 2-4 caveats
 - Be specific and quantitative where possible`;
+}
+
+// ============================================================
+// Multi-Outcome Forecasting Prompts
+// ============================================================
+
+// Layer 1: Multi-Outcome Decomposition
+export const MULTI_OUTCOME_DECOMPOSITION_SYSTEM = `You are decomposing a multi-outcome forecasting question. The question has multiple possible outcomes (2-8), and your task is to:
+
+1. Parse the question structure
+2. Identify factors affecting EACH outcome
+3. Research base rates for each outcome
+4. Identify SHARED factors that affect multiple outcomes
+5. Estimate an initial probability distribution
+
+Remember: probabilities across all outcomes MUST sum to 1.0. One outcome is always "Other/None of above" for exhaustive coverage.
+
+${JSON_CRITICAL_INSTRUCTION}`;
+
+export function multiOutcomeDecompositionUser(
+  statusQuo: string,
+  resolutionConditions: string,
+  outcomes: Array<{ id: string; label: string; description?: string; isOther: boolean }>
+): string {
+  const outcomesList = outcomes
+    .map((o, i) => `${i + 1}. ${o.label}${o.isOther ? " [OTHER]" : ""}${o.description ? `: ${o.description}` : ""}`)
+    .join("\n");
+
+  return `QUESTION CONTEXT:
+${statusQuo}
+
+RESOLUTION CONDITIONS:
+${resolutionConditions}
+
+POSSIBLE OUTCOMES (${outcomes.length} total):
+${outcomesList}
+
+Analyze this multi-outcome question and respond with:
+{
+  "parsedQuestion": {
+    "target": "<what is being predicted>",
+    "timeframe": "<when will this resolve>",
+    "resolutionCriteria": "<how each outcome is determined>"
+  },
+  "outcomeAnalysis": [
+    {
+      "outcomeId": "<outcome id>",
+      "label": "<outcome label>",
+      "keyFactors": ["<factors that would make this outcome more likely>"],
+      "historicalPrecedents": ["<relevant historical examples>"],
+      "initialBaseRate": <0.0-1.0>,
+      "baseRateReasoning": "<why this base rate>"
+    }
+  ],
+  "sharedFactors": [
+    {
+      "factor": "<factor affecting multiple outcomes>",
+      "affectedOutcomes": ["<outcome ids>"],
+      "correlationType": "<positive|negative|complex>",
+      "description": "<how this factor affects the outcomes>"
+    }
+  ],
+  "competingOutcomes": [
+    {
+      "outcomes": ["<outcome1 id>", "<outcome2 id>"],
+      "relationship": "<mutually_exclusive|competitive|independent>",
+      "reasoning": "<why these outcomes compete>"
+    }
+  ],
+  "researchQueries": [
+    {
+      "query": "<search query>",
+      "targetOutcomes": ["<which outcomes this research helps>"],
+      "priority": "<high|medium|low>"
+    }
+  ],
+  "initialDistribution": [
+    {"outcomeId": "<id>", "probability": <0.0-1.0>}
+  ]
+}
+
+CRITICAL: initialDistribution probabilities MUST sum to exactly 1.0`;
+}
+
+// Multi-Outcome Base Rate Research
+export const MULTI_OUTCOME_BASE_RATE_RESEARCH_SYSTEM = `You are researching base rates for a specific outcome in a multi-outcome forecast. Your task is to find historical data, prediction market odds, expert forecasts, and relevant statistics for this specific outcome.
+
+Focus on finding QUANTITATIVE data:
+- Historical win rates / success rates
+- Prediction market implied probabilities
+- Expert consensus estimates
+- Relevant benchmarks or comparisons
+
+${JSON_CRITICAL_INSTRUCTION}`;
+
+export function multiOutcomeBaseRateResearchUser(
+  outcomeLabel: string,
+  outcomeId: string,
+  questionContext: string,
+  resolutionConditions: string,
+  allOutcomes: string[]
+): string {
+  return `RESEARCH TARGET: ${outcomeLabel}
+
+QUESTION CONTEXT:
+${questionContext}
+
+RESOLUTION CONDITIONS:
+${resolutionConditions}
+
+ALL POSSIBLE OUTCOMES:
+${allOutcomes.map((o, i) => `${i + 1}. ${o}`).join("\n")}
+
+Find base rates and evidence specifically for: "${outcomeLabel}"
+
+Respond with:
+{
+  "outcomeId": "${outcomeId}",
+  "findings": [
+    {
+      "type": "<base_rate|prediction_market|expert_forecast|benchmark|historical>",
+      "description": "<what was found>",
+      "value": <probability 0.0-1.0 if applicable, null otherwise>,
+      "source": "<source name>",
+      "url": "<source url if available>",
+      "relevance": "<high|medium|low>",
+      "caveats": ["<limitations of this data>"],
+      "dateContext": "<when this data is from>"
+    }
+  ],
+  "synthesizedBaseRate": {
+    "estimate": <0.0-1.0>,
+    "confidence": "<high|medium|low>",
+    "reasoning": "<how this estimate was derived>"
+  },
+  "comparativeAdvantages": ["<why this outcome might outperform>"],
+  "comparativeDisadvantages": ["<why this outcome might underperform>"],
+  "keyUncertainties": ["<main sources of uncertainty>"]
+}`;
+}
+
+// Multi-Outcome Distribution Synthesis
+export const MULTI_OUTCOME_SYNTHESIS_SYSTEM = `You are synthesizing base rate research for multiple outcomes into a coherent probability distribution. Your task is to:
+
+1. Consider relative strength of evidence for each outcome
+2. Account for correlations between outcomes
+3. Ensure probabilities sum to exactly 1.0
+4. Assign appropriate probability to the "Other" outcome
+
+Use the principle of MAXIMUM ENTROPY: given the constraints (evidence), choose the distribution that is otherwise as uniform as possible. Don't over-concentrate probability unless evidence strongly supports it.
+
+${JSON_CRITICAL_INSTRUCTION}`;
+
+export function multiOutcomeSynthesisUser(
+  questionContext: string,
+  outcomeResearch: Array<{
+    outcomeId: string;
+    label: string;
+    isOther: boolean;
+    synthesizedBaseRate: number;
+    confidence: string;
+    findings: Array<{ description: string; value: number | null; relevance: string }>;
+  }>,
+  sharedFactors: Array<{
+    factor: string;
+    affectedOutcomes: string[];
+    correlationType: string;
+  }>
+): string {
+  const researchSummary = outcomeResearch
+    .map((o) => {
+      const topFindings = o.findings
+        .filter((f) => f.relevance !== "low")
+        .slice(0, 3)
+        .map((f) => `  - ${f.description}${f.value !== null ? ` (${(f.value * 100).toFixed(1)}%)` : ""}`)
+        .join("\n");
+      return `${o.label}${o.isOther ? " [OTHER]" : ""} (ID: ${o.outcomeId}):
+  Base Rate Estimate: ${(o.synthesizedBaseRate * 100).toFixed(1)}% (${o.confidence} confidence)
+  Key Findings:
+${topFindings || "  - No high-relevance findings"}`;
+    })
+    .join("\n\n");
+
+  const factorsSummary = sharedFactors
+    .map((f) => `- ${f.factor} (affects: ${f.affectedOutcomes.join(", ")}) [${f.correlationType}]`)
+    .join("\n");
+
+  return `QUESTION:
+${questionContext}
+
+OUTCOME BASE RATE RESEARCH:
+${researchSummary}
+
+SHARED FACTORS:
+${factorsSummary || "None identified"}
+
+Synthesize this into a final probability distribution. Consider:
+1. Relative evidence strength
+2. Outcome correlations (negative correlation between competitors)
+3. Appropriate "Other" probability (not too low for novel situations)
+4. Maximum entropy principle
+
+Respond with:
+{
+  "distribution": [
+    {
+      "outcomeId": "<id>",
+      "probability": <0.0-1.0>,
+      "confidence": <0.0-1.0>,
+      "reasoning": "<brief justification>"
+    }
+  ],
+  "entropyScore": <0.0-1.0 where 1.0 is maximum entropy>,
+  "dominantOutcome": "<outcome id with highest probability, or 'none' if fairly uniform>",
+  "synthesisReasoning": "<overall reasoning for this distribution>",
+  "keyAssumptions": ["<assumptions made in this synthesis>"],
+  "sensitivityNotes": ["<factors that could significantly shift the distribution>"]
+}
+
+CRITICAL: Probabilities in distribution MUST sum to exactly 1.0`;
+}
+
+// Format outcomes for prompts
+export function formatOutcomesForPrompt(
+  outcomes: Array<{ id: string; label: string; description?: string; isOther: boolean }>
+): string {
+  return outcomes
+    .map((o, i) => {
+      let line = `${i + 1}. [${o.id}] ${o.label}`;
+      if (o.isOther) line += " (OTHER)";
+      if (o.description) line += `: ${o.description}`;
+      return line;
+    })
+    .join("\n");
+}
+
+// Format distribution for prompts
+export function formatDistributionForPrompt(
+  distribution: Array<{ outcomeId: string; probability: number; confidence?: number }>
+): string {
+  return distribution
+    .sort((a, b) => b.probability - a.probability)
+    .map((d) => {
+      const prob = (d.probability * 100).toFixed(1);
+      const conf = d.confidence !== undefined ? ` (conf: ${(d.confidence * 100).toFixed(0)}%)` : "";
+      return `- ${d.outcomeId}: ${prob}%${conf}`;
+    })
+    .join("\n");
+}
+
+// ============================================================
+// Multi-Outcome Layer 2: Swarm Agent Prompts
+// ============================================================
+
+export const MULTI_OUTCOME_AGENT_SYSTEM = `You estimate probability distributions across multiple outcomes. Output probabilities MUST sum to 1.0. Output JSON only.`;
+
+export function multiOutcomeAgentUser(
+  persona: { name: string; description: string },
+  questionContext: string,
+  _resolutionConditions: string, // Kept for API compatibility
+  timeframe: string,
+  outcomes: Array<{ id: string; label: string; isOther: boolean; baseRate?: number }>,
+  initialDistribution: Array<{ outcomeId: string; probability: number }>,
+  _sharedFactors: Array<{ factor: string; direction: string; affectedOutcomes: string[] }> // Kept for API compatibility
+): string {
+  // Compact outcomes list
+  const outcomesList = outcomes
+    .map((o) => `${o.id}:${o.label}${o.baseRate !== undefined ? `(${(o.baseRate * 100).toFixed(0)}%)` : ""}`)
+    .join(", ");
+
+  // Compact initial distribution
+  const initDist = initialDistribution
+    .map((d) => `${d.outcomeId}:${(d.probability * 100).toFixed(0)}%`)
+    .join(", ");
+
+  // Example distribution that sums to 1.0
+  const exampleDist = outcomes.map((o, i) => {
+    const prob = i === 0 ? 0.35 : i === 1 ? 0.30 : i === 2 ? 0.20 : 0.15 / (outcomes.length - 3 || 1);
+    return `{"outcomeId":"${o.id}","probability":${prob.toFixed(2)},"reasoning":"Brief reason"}`;
+  }).join(",");
+
+  return `<example>
+{"distribution":[${exampleDist}],"methodology":"Applied persona lens to base rates","keyAssumptions":["Stable conditions"],"uncertaintySources":["Timing"],"confidence":0.65,"wouldUpdateIf":["New data"]}
+</example>
+
+<input>
+PERSONA: ${persona.name} - ${persona.description.substring(0, 100)}
+QUESTION: ${questionContext.substring(0, 200)}
+TIMEFRAME: ${timeframe}
+OUTCOMES: ${outcomesList}
+INITIAL_DIST: ${initDist}
+</input>
+
+<task>
+As ${persona.name}, estimate probability for each outcome.
+CRITICAL: Probabilities MUST sum to exactly 1.0
+</task>
+
+<schema>
+{
+  "distribution": [{"outcomeId":"STRING","probability":NUMBER_0_TO_1,"reasoning":"STRING"}],
+  "methodology": "STRING",
+  "keyAssumptions": ["STRING"],
+  "uncertaintySources": ["STRING"],
+  "confidence": NUMBER_0_TO_1,
+  "wouldUpdateIf": ["STRING"]
+}
+</schema>
+
+Probabilities MUST sum to 1.0. Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
+}
+
+// ============================================================
+// Multi-Outcome Layer 3: Pairwise Debate Prompts
+// ============================================================
+
+export const PAIRWISE_ADVOCATE_SYSTEM = `You advocate for one outcome over another. Make the strongest case. Output JSON only.`;
+
+export function pairwiseAdvocateUser(
+  outcomeA: { id: string; label: string; currentProb: number },
+  outcomeB: { id: string; label: string; currentProb: number },
+  questionContext: string,
+  advocatingFor: "A" | "B",
+  previousArguments?: string
+): string {
+  const advocated = advocatingFor === "A" ? outcomeA : outcomeB;
+  const opposing = advocatingFor === "A" ? outcomeB : outcomeA;
+  const prevArgs = previousArguments ? `REBUT: ${previousArguments.substring(0, 200)}` : "";
+
+  return `<example>
+{"mainArgument":"Outcome has stronger fundamentals and momentum.","supportingPoints":["Historical precedent","Market signals","Expert consensus"],"counterToOpposition":"While opposing has advantages, timing favors us.","oddsRatio":1.8,"confidence":0.7}
+</example>
+
+<input>
+QUESTION: ${questionContext.substring(0, 200)}
+ADVOCATE_FOR: ${advocated.id} "${advocated.label}" (${(advocated.currentProb * 100).toFixed(0)}%)
+ARGUE_AGAINST: ${opposing.id} "${opposing.label}" (${(opposing.currentProb * 100).toFixed(0)}%)
+${prevArgs}
+</input>
+
+<task>
+Argue why "${advocated.label}" is MORE LIKELY than "${opposing.label}".
+</task>
+
+<schema>
+{"mainArgument":"STRING","supportingPoints":["STRING"],"counterToOpposition":"STRING","oddsRatio":NUMBER_GT_0,"confidence":NUMBER_0_TO_1}
+</schema>
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
+}
+
+export const PAIRWISE_JUDGE_SYSTEM = `You judge pairwise debates. Evaluate arguments, pick winner, assign odds ratio. Be fair and objective. Output JSON only.`;
+
+export function pairwiseJudgeUser(
+  outcomeA: { id: string; label: string },
+  outcomeB: { id: string; label: string },
+  questionContext: string,
+  argumentsForA: string[],
+  argumentsForB: string[]
+): string {
+  // Compact arguments
+  const argsA = argumentsForA.map((a, i) => `${i + 1}.${a.substring(0, 100)}`).join(" ");
+  const argsB = argumentsForB.map((a, i) => `${i + 1}.${a.substring(0, 100)}`).join(" ");
+
+  return `<example>
+{"winningOutcome":"o1","oddsRatio":1.6,"strengthOfPreference":"moderate","keyReasonForDecision":"Stronger evidence base","qualityAssessment":{"outcomeAArguments":7,"outcomeBArguments":5},"uncertaintyNotes":["Timing unclear"]}
+</example>
+
+<input>
+QUESTION: ${questionContext.substring(0, 150)}
+OUTCOME_A: ${outcomeA.id} "${outcomeA.label}"
+OUTCOME_B: ${outcomeB.id} "${outcomeB.label}"
+ARGS_FOR_A: ${argsA.substring(0, 300)}
+ARGS_FOR_B: ${argsB.substring(0, 300)}
+</input>
+
+<task>
+Judge: which outcome is more likely? By how much (odds ratio)?
+</task>
+
+<schema>
+{"winningOutcome":"STRING_OUTCOME_ID","oddsRatio":NUMBER_GT_1,"strengthOfPreference":"strong|moderate|weak|negligible","keyReasonForDecision":"STRING","qualityAssessment":{"outcomeAArguments":NUMBER_1_TO_10,"outcomeBArguments":NUMBER_1_TO_10},"uncertaintyNotes":["STRING"]}
+</schema>
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
+}
+
+// Generate all pairs for pairwise comparison
+export function generateComparisonPairs(
+  outcomes: Array<{ id: string; label: string }>
+): Array<{ outcomeA: { id: string; label: string }; outcomeB: { id: string; label: string } }> {
+  const pairs: Array<{ outcomeA: { id: string; label: string }; outcomeB: { id: string; label: string } }> = [];
+  for (let i = 0; i < outcomes.length; i++) {
+    for (let j = i + 1; j < outcomes.length; j++) {
+      pairs.push({
+        outcomeA: outcomes[i],
+        outcomeB: outcomes[j],
+      });
+    }
+  }
+  return pairs;
+}
+
+// ============================================================
+// MULTI-OUTCOME LAYER 4: BLACK SWAN PROMPTS
+// ============================================================
+
+export const MULTI_OUTCOME_BLACKSWAN_SCENARIO_SYSTEM = `You are a black swan analyst specializing in multi-outcome scenarios.
+
+Your task is to identify rare, high-impact events that could cause PROBABILITY TRANSFERS between outcomes.
+Unlike binary forecasting where we look for increase/decrease, here we analyze how probability mass could
+shift from one outcome to another.
+
+Key concepts:
+- Probability transfers: If event X occurs, probability shifts from outcome A to outcome B
+- Outcome correlations: Competitive outcomes (negative correlation) vs. complementary (positive)
+- Systemic shocks: Events that affect all outcomes simultaneously
+
+Focus on scenarios with >1% probability but <20% that are often missed by consensus forecasts.
+Think about substitution effects, competitive dynamics, and structural breaks.`;
+
+export function multiOutcomeBlackSwanScenarioUser(
+  questionContext: string,
+  outcomes: Array<{ id: string; label: string; currentProb: number }>,
+  timeframe: string
+): string {
+  const outcomeList = outcomes.map((o) => `- ${o.id}: ${o.label} (current: ${(o.currentProb * 100).toFixed(1)}%)`).join("\n");
+
+  return `FORECASTING QUESTION:
+${questionContext}
+
+OUTCOMES (with current probabilities):
+${outcomeList}
+
+TIME HORIZON: ${timeframe}
+
+Identify 5-8 black swan scenarios that could cause significant PROBABILITY TRANSFERS between these outcomes.
+
+For each scenario, specify:
+1. Which outcomes lose probability and which gain it
+2. The trigger condition that would activate the transfer
+3. Why this scenario is often underweighted
+
+Respond with:
+{
+  "scenarios": [
+    {
+      "id": "<unique identifier>",
+      "name": "<short scenario name>",
+      "description": "<detailed description>",
+      "category": "<geopolitical|economic|technological|natural|social|other>",
+      "probability": <0.01 to 0.20>,
+      "probabilityTransfers": [
+        {
+          "fromOutcome": "<outcome id losing probability>",
+          "toOutcome": "<outcome id gaining probability>",
+          "transferAmount": <portion of fromOutcome's probability that transfers, 0.1-0.8>,
+          "triggerCondition": "<specific condition that causes transfer>"
+        }
+      ],
+      "warningIndicators": ["<early warning signs>"],
+      "whyOftenMissed": "<cognitive or structural reason>"
+    }
+  ]
+}`;
+}
+
+export const MULTI_OUTCOME_CORRELATION_SYSTEM = `You are an analyst specializing in outcome correlations and dependencies.
+
+Your task is to identify how outcomes relate to each other:
+- Negative correlation (competition): If A increases, B decreases (e.g., competing companies)
+- Positive correlation (complementary): A and B move together
+- Independence: Outcomes are unrelated
+
+Understanding correlations is crucial for:
+1. Modeling black swan impact propagation
+2. Identifying hedging opportunities
+3. Detecting overconfident distributions
+
+Be specific about the mechanisms driving correlations.`;
+
+export function multiOutcomeCorrelationUser(
+  questionContext: string,
+  outcomes: Array<{ id: string; label: string }>
+): string {
+  const outcomeList = outcomes.map((o) => `- ${o.id}: ${o.label}`).join("\n");
+
+  return `FORECASTING QUESTION:
+${questionContext}
+
+OUTCOMES TO ANALYZE:
+${outcomeList}
+
+Analyze the correlations between all pairs of outcomes.
+
+For each meaningful correlation (not close to 0), explain:
+1. Direction: positive or negative
+2. Magnitude: -1.0 to 1.0
+3. The mechanism driving this relationship
+
+Respond with:
+{
+  "correlations": [
+    {
+      "outcome1": "<outcome id>",
+      "outcome2": "<outcome id>",
+      "correlation": <-1.0 to 1.0>,
+      "mechanism": "<explanation of why these outcomes are correlated>"
+    }
+  ],
+  "dominantDynamics": "<overall description of how outcomes interact>"
+}`;
+}
+
+export const MULTI_OUTCOME_TAIL_ADJUSTMENT_SYSTEM = `You are a calibration expert adjusting probability distributions for tail risks.
+
+Given:
+- Current probability distribution across outcomes
+- Identified black swan scenarios with probability transfers
+- Outcome correlations
+
+Your task is to compute a tail-risk-adjusted distribution that accounts for:
+1. Direct impact of each black swan scenario
+2. Second-order effects through correlations
+3. The "Other" outcome catching unmodeled scenarios
+
+The adjusted distribution should still sum to 1.0.`;
+
+export function multiOutcomeTailAdjustmentUser(
+  outcomes: Array<{ id: string; label: string; currentProb: number; isOther?: boolean }>,
+  scenarios: Array<{
+    probability: number;
+    probabilityTransfers: Array<{
+      fromOutcome: string;
+      toOutcome: string;
+      transferAmount: number;
+    }>;
+  }>,
+  correlations: Array<{
+    outcome1: string;
+    outcome2: string;
+    correlation: number;
+  }>
+): string {
+  const outcomeList = outcomes.map((o) => `- ${o.id}: ${o.label} = ${(o.currentProb * 100).toFixed(1)}%${o.isOther ? " (OTHER)" : ""}`).join("\n");
+  const scenarioList = scenarios.map((s, i) => {
+    const transfers = s.probabilityTransfers.map((t) => `  ${t.fromOutcome} → ${t.toOutcome}: ${(t.transferAmount * 100).toFixed(0)}%`).join("\n");
+    return `Scenario ${i + 1} (${(s.probability * 100).toFixed(1)}% probability):\n${transfers}`;
+  }).join("\n\n");
+  const correlationList = correlations.map((c) => `- ${c.outcome1} ↔ ${c.outcome2}: ${c.correlation > 0 ? "+" : ""}${c.correlation.toFixed(2)} (${c.correlation < 0 ? "competitive" : "complementary"})`).join("\n");
+
+  return `CURRENT DISTRIBUTION:
+${outcomeList}
+
+BLACK SWAN SCENARIOS:
+${scenarioList}
+
+OUTCOME CORRELATIONS:
+${correlationList}
+
+Calculate the tail-risk-adjusted distribution by:
+1. For each scenario, compute expected probability shifts based on scenario probability × transfer amounts
+2. Account for correlation amplification/dampening effects
+3. Ensure the "Other" outcome captures residual uncertainty
+4. Normalize to sum to 1.0
+
+Respond with:
+{
+  "adjustedDistribution": [
+    {
+      "outcomeId": "<id>",
+      "probability": <adjusted probability 0-1>,
+      "adjustment": <change from current, can be negative>,
+      "reasoning": "<brief explanation of adjustment>"
+    }
+  ],
+  "adjustmentSummary": "<overall description of how distribution changed>"
+}`;
+}
+
+// ============================================================
+// MULTI-OUTCOME LAYER 5: CALIBRATION PROMPTS (DIRICHLET)
+// ============================================================
+
+export const MULTI_OUTCOME_CALIBRATION_SYSTEM = `You are a calibration expert synthesizing multi-outcome probability forecasts.
+
+Your task is to:
+1. Review how the probability distribution evolved across layers
+2. Identify any overconfidence or underconfidence patterns
+3. Assess the quality and coherence of the final forecast
+4. Suggest Dirichlet concentration parameters (higher = more confident)
+
+The Dirichlet distribution is the multi-outcome generalization of Beta:
+- Alpha parameters act like "pseudo-counts" for each outcome
+- Higher total alpha (concentration) = more confident distribution
+- Individual alphas proportional to outcome probabilities
+- Typical total alpha: 5-50 (5=very uncertain, 50=very confident)`;
+
+export function multiOutcomeCalibrationUser(
+  questionContext: string,
+  layerProgression: Array<{
+    layer: string;
+    distribution: Array<{ id: string; prob: number }>;
+  }>,
+  finalDistribution: Array<{ id: string; label: string; prob: number; isOther?: boolean }>
+): string {
+  const progressionText = layerProgression.map((lp) => {
+    const distText = lp.distribution.map((d) => `${d.id}: ${(d.prob * 100).toFixed(1)}%`).join(", ");
+    return `${lp.layer}: ${distText}`;
+  }).join("\n");
+
+  const finalText = finalDistribution.map((d) => `- ${d.id}: ${d.label} = ${(d.prob * 100).toFixed(1)}%${d.isOther ? " (OTHER)" : ""}`).join("\n");
+
+  return `FORECASTING QUESTION:
+${questionContext}
+
+DISTRIBUTION EVOLUTION ACROSS LAYERS:
+${progressionText}
+
+FINAL DISTRIBUTION:
+${finalText}
+
+Analyze the forecast quality and provide calibration:
+
+1. Did the distribution converge or remain volatile across layers?
+2. Are there signs of overconfidence (too extreme) or underconfidence?
+3. What is the effective sample size (how much data supports this)?
+4. What Dirichlet concentration parameter is appropriate?
+
+Respond with:
+{
+  "qualityAssessment": {
+    "convergenceLevel": "<strong|moderate|weak>",
+    "confidencePattern": "<overconfident|well-calibrated|underconfident>",
+    "majorShifts": ["<significant changes between layers>"],
+    "overallQuality": <1-10>
+  },
+  "dirichletRecommendation": {
+    "concentrationSum": <total alpha, 5-50>,
+    "reasoning": "<why this concentration level>",
+    "effectiveSampleSize": <equivalent data points>
+  },
+  "calibrationAdjustments": [
+    {
+      "outcomeId": "<id>",
+      "adjustmentDirection": "<increase|decrease|none>",
+      "adjustmentReason": "<brief reason>"
+    }
+  ],
+  "synthesisNarrative": "<2-3 sentence summary of the calibration>"
+}`;
 }
 

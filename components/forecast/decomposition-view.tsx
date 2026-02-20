@@ -306,13 +306,13 @@ export function DecompositionView({ data }: DecompositionViewProps) {
           <div className="flex items-center justify-between mb-4">
             <div>
               <div className="text-4xl font-bold">
-                {formatProbability(synthesizedBaseRate.estimate)}
+                {formatProbability(synthesizedBaseRate?.estimate ?? 0.5)}
               </div>
               <div className="flex items-center gap-2 mt-1">
                 <span className="text-sm text-muted-foreground">
                   Confidence:
                 </span>
-                <ConfidenceBadge confidence={synthesizedBaseRate.confidence} />
+                <ConfidenceBadge confidence={synthesizedBaseRate?.confidence ?? 0.5} />
               </div>
             </div>
             <TrendingUp className="h-12 w-12 text-muted-foreground/20" />
@@ -321,7 +321,7 @@ export function DecompositionView({ data }: DecompositionViewProps) {
           <div>
             <h4 className="text-sm font-medium mb-2">Synthesis Reasoning</h4>
             <p className="text-sm text-muted-foreground">
-              {synthesizedBaseRate.reasoning}
+              {synthesizedBaseRate?.reasoning ?? "No reasoning available"}
             </p>
           </div>
         </CardContent>

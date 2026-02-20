@@ -8,6 +8,14 @@ import {
   AgentPersonaId,
   AggregateStats,
   Layer1Output,
+  // Multi-outcome types
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer2Output,
+  SwarmAgentDistribution,
+  OutcomeDisagreement,
+  ProbabilityDistribution,
+  OutcomeDefinition,
+  normalizeProbabilities,
 } from "./types";
 import {
   AGENT_PERSONAS,
@@ -15,7 +23,16 @@ import {
   formatDecompositionForAgents,
   formatReferenceClassesForAgents,
   formatMainQuestion,
+  // Multi-outcome prompts
+  MULTI_OUTCOME_AGENT_SYSTEM,
+  multiOutcomeAgentUser,
 } from "./prompts";
+import {
+  aggregateDistributionsGeometric,
+  averageJSD,
+  calculateOutcomeDisagreement,
+  entropyRatio,
+} from "./probability-utils";
 
 // ============================================================
 // Debug Logging
@@ -491,6 +508,284 @@ export async function executeLayer2(
   });
 
   ctx.onProgress?.("layer2_complete", "Layer 2 complete");
+
+  return output;
+}
+
+// ============================================================
+// Multi-Outcome Layer 2: Context & Types
+// ============================================================
+
+export interface MultiOutcomeLayer2Context {
+  reasoningModel: string;
+  outcomes: OutcomeDefinition[];
+  onProgress?: (stage: string, message: string) => void;
+}
+
+interface MultiOutcomeAgentResponse {
+  distribution: Array<{
+    outcomeId: string;
+    probability: number;
+    reasoning?: string;
+  }>;
+  methodology: string;
+  keyAssumptions: string[];
+  uncertaintySources?: string[];
+  confidence: number;
+  wouldUpdateIf?: string[];
+}
+
+// ============================================================
+// Multi-Outcome Layer 2: Single Agent Estimation
+// ============================================================
+
+async function runMultiOutcomeAgentEstimation(
+  ctx: MultiOutcomeLayer2Context,
+  agent: AgentPersona,
+  layer1Output: MultiOutcomeLayer1Output
+): Promise<SwarmAgentDistribution> {
+  const startTime = Date.now();
+
+  debugLog("runMultiOutcomeAgent", `Starting ${agent.id}`, {
+    agentName: agent.name,
+    outcomeCount: layer1Output.outcomeAnalysis.length,
+  });
+
+  // Build prompt outcome context using canonical outcome definitions from pipeline input.
+  const baseRateByOutcomeId = new Map(
+    layer1Output.outcomeAnalysis.map((oa) => [oa.outcomeId, oa.baseRate])
+  );
+  const initialProbByOutcomeId = new Map(
+    layer1Output.initialDistribution.outcomes.map((o) => [o.outcomeId, o.probability])
+  );
+  const fallbackBaseRate = ctx.outcomes.length > 0 ? 1 / ctx.outcomes.length : 0;
+
+  const outcomes = ctx.outcomes.map((outcome) => ({
+    id: outcome.id,
+    label: outcome.label,
+    isOther: outcome.isOther,
+    baseRate:
+      baseRateByOutcomeId.get(outcome.id) ??
+      initialProbByOutcomeId.get(outcome.id) ??
+      fallbackBaseRate,
+  }));
+
+  const userPrompt = multiOutcomeAgentUser(
+    { name: agent.name, description: agent.systemPrompt },
+    layer1Output.parsedQuestion.clarifiedQuestion,
+    layer1Output.parsedQuestion.resolutionCriteria.join("\n"),
+    layer1Output.parsedQuestion.timeHorizon,
+    outcomes,
+    layer1Output.initialDistribution.outcomes,
+    layer1Output.sharedFactors.map((f) => ({
+      factor: f.factor,
+      direction: f.direction,
+      affectedOutcomes: f.affectedOutcomes,
+    }))
+  );
+
+  debugLog("runMultiOutcomeAgent", `${agent.id} calling reasoning model`);
+
+  const result = await callReasoningModel(
+    ctx.reasoningModel,
+    MULTI_OUTCOME_AGENT_SYSTEM,
+    userPrompt,
+    {
+      reasoning: true,
+      temperature: CONFIG.reasoningTemperature,
+      maxTokens: CONFIG.maxReasoningTokens,
+    }
+  );
+
+  debugLog("runMultiOutcomeAgent", `${agent.id} received response`, {
+    contentLength: result.content?.length,
+    durationMs: Date.now() - startTime,
+  });
+
+  // Parse response
+  const parsed = extractJson<MultiOutcomeAgentResponse>(result.content);
+  if (!parsed || !parsed.distribution) {
+    debugError("runMultiOutcomeAgent", `${agent.id} failed to parse response`);
+    throw new Error(`${agent.id} failed to produce valid distribution`);
+  }
+
+  // Align model output to known outcomes only, then normalize to keep the
+  // distribution exhaustive and stable across all agents.
+  const expectedOutcomeIds = outcomes.map((o) => o.id);
+  const expectedOutcomeSet = new Set(expectedOutcomeIds);
+  const rawByOutcomeId = new Map<string, number>(expectedOutcomeIds.map((id) => [id, 0]));
+
+  let validEntries = 0;
+  for (const entry of parsed.distribution) {
+    if (
+      typeof entry?.outcomeId === "string" &&
+      expectedOutcomeSet.has(entry.outcomeId) &&
+      typeof entry?.probability === "number" &&
+      Number.isFinite(entry.probability)
+    ) {
+      rawByOutcomeId.set(entry.outcomeId, Math.max(0, entry.probability));
+      validEntries += 1;
+    }
+  }
+
+  if (validEntries === 0) {
+    for (const item of layer1Output.initialDistribution.outcomes) {
+      if (expectedOutcomeSet.has(item.outcomeId)) {
+        rawByOutcomeId.set(item.outcomeId, Math.max(0, item.probability));
+      }
+    }
+  }
+
+  const normalized = normalizeProbabilities(
+    expectedOutcomeIds.map((outcomeId) => ({
+      outcomeId,
+      probability: rawByOutcomeId.get(outcomeId) ?? 0,
+    }))
+  );
+
+  const distribution: ProbabilityDistribution = {
+    outcomes: normalized.map((n) => ({
+      outcomeId: n.outcomeId,
+      probability: n.probability,
+      confidence: parsed.confidence,
+      reasoning: parsed.distribution.find((d) => d.outcomeId === n.outcomeId)?.reasoning,
+    })),
+    entropyScore: undefined,
+  };
+
+  debugLog("runMultiOutcomeAgent", `${agent.id} complete`, {
+    distribution: distribution.outcomes.map((o) => ({
+      id: o.outcomeId,
+      prob: (o.probability * 100).toFixed(1) + "%",
+    })),
+    durationMs: Date.now() - startTime,
+  });
+
+  return {
+    agentId: agent.id,
+    agentPersona: agent.name,
+    distribution,
+    methodology: parsed.methodology,
+    keyAssumptions: parsed.keyAssumptions || [],
+    confidenceLevel: parsed.confidence > 0.7 ? "high" : parsed.confidence > 0.4 ? "medium" : "low",
+  };
+}
+
+// ============================================================
+// Multi-Outcome Layer 2: Main Execution
+// ============================================================
+
+export async function executeMultiOutcomeLayer2(
+  ctx: MultiOutcomeLayer2Context,
+  layer1Output: MultiOutcomeLayer1Output
+): Promise<MultiOutcomeLayer2Output> {
+  const startTime = Date.now();
+  const agents = Object.values(AGENT_PERSONAS);
+
+  debugLog("executeMultiOutcomeLayer2", "=== MULTI-OUTCOME LAYER 2 STARTED ===", {
+    agentCount: agents.length,
+    reasoningModel: ctx.reasoningModel,
+    outcomeCount: layer1Output.outcomeAnalysis.length,
+  });
+
+  ctx.onProgress?.("swarm_start", `Starting ${agents.length} parallel agent estimations...`);
+
+  // Run all agents in parallel
+  const results = await Promise.allSettled(
+    agents.map((agent) => runMultiOutcomeAgentEstimation(ctx, agent, layer1Output))
+  );
+
+  // Process results
+  const successful: SwarmAgentDistribution[] = [];
+  const failed: { agentId: string; error: string }[] = [];
+
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const agent = agents[i];
+
+    if (result.status === "fulfilled") {
+      successful.push(result.value);
+      ctx.onProgress?.("agent_complete", `${agent.name}: Distribution estimated`);
+      debugLog("executeMultiOutcomeLayer2", `Agent ${agent.id} succeeded`);
+    } else {
+      failed.push({
+        agentId: agent.id,
+        error: result.reason?.message || "Unknown error",
+      });
+      ctx.onProgress?.("agent_complete", `${agent.name}: FAILED`);
+      debugError("executeMultiOutcomeLayer2", `Agent ${agent.id} failed`, result.reason);
+    }
+  }
+
+  // Check minimum threshold
+  if (successful.length < CONFIG.minSuccessfulAgents) {
+    throw new Layer2Error(
+      `Insufficient successful agents: ${successful.length}/${agents.length}`,
+      "agent_estimation",
+      false
+    );
+  }
+
+  // Aggregate distributions using geometric mean
+  ctx.onProgress?.("aggregation", "Aggregating agent distributions...");
+  const distributions = successful.map((s) => s.distribution);
+  const aggregatedDistribution = aggregateDistributionsGeometric(distributions);
+
+  // Calculate disagreement metrics
+  const jsDivergence = averageJSD(distributions);
+
+  // Preserve canonical labels/isOther flags from the original outcome config.
+  const outcomeDefinitions = ctx.outcomes.map((outcome) => ({
+    id: outcome.id,
+    label: outcome.label,
+    isOther: outcome.isOther,
+    order: outcome.order,
+  }));
+  const outcomeDisagreement = calculateOutcomeDisagreement(distributions, outcomeDefinitions);
+
+  // Map outcome disagreement to our output type
+  const disagreementOutput: OutcomeDisagreement[] = outcomeDisagreement.map((od) => ({
+    outcomeId: od.outcomeId,
+    standardDeviation: od.standardDeviation,
+    range: od.range,
+    coefficientOfVariation: od.coefficientOfVariation,
+  }));
+
+  // Calculate average entropy across agent distributions
+  const avgEntropy = distributions.length > 0
+    ? distributions.reduce((sum, d) => sum + entropyRatio(d), 0) / distributions.length
+    : 0;
+
+  const output: MultiOutcomeLayer2Output = {
+    agentEstimates: successful,
+    aggregatedDistribution,
+    outcomeDisagreement: disagreementOutput,
+    aggregateMetrics: {
+      jensenShannonDivergence: jsDivergence,
+      averageEntropy: avgEntropy,
+      consensusScore: Math.exp(-4 * jsDivergence), // Same formula as binary
+    },
+    metadata: {
+      totalAgentsAttempted: agents.length,
+      successfulAgents: successful.length,
+      failedAgents: failed.length,
+      failedAgentIds: failed.map((f) => f.agentId),
+      tokensUsed: 0,
+      durationMs: Date.now() - startTime,
+    },
+  };
+
+  debugLog("executeMultiOutcomeLayer2", "=== MULTI-OUTCOME LAYER 2 COMPLETE ===", {
+    durationMs: Date.now() - startTime,
+    successfulAgents: successful.length,
+    jsDivergence,
+    aggregatedDistribution: output.aggregatedDistribution.outcomes.map((o) => ({
+      id: o.outcomeId,
+      prob: (o.probability * 100).toFixed(1) + "%",
+    })),
+  });
+
+  ctx.onProgress?.("layer2_complete", "Layer 2 complete: Agent distributions aggregated");
 
   return output;
 }

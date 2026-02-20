@@ -20,10 +20,25 @@ import {
   Layer5QualityMetrics,
   CalibrationSynthesisOutput,
   Layer5Metadata,
+  // Multi-outcome types
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer3Output,
+  MultiOutcomeLayer4Output,
+  MultiOutcomeLayer5Output,
+  DirichletParameters,
+  OutcomeInterval,
+  MultiOutcomeCalibrationMetrics,
+  LayerDistributionProgression,
+  OutcomeDefinition,
+  ProbabilityDistribution,
+  normalizeProbabilities,
 } from "./types";
 import {
   CALIBRATION_SYNTHESIS_SYSTEM,
   calibrationSynthesisUser,
+  // Multi-outcome prompts
+  MULTI_OUTCOME_CALIBRATION_SYSTEM,
+  multiOutcomeCalibrationUser,
 } from "./prompts";
 
 // ============================================================
@@ -854,4 +869,434 @@ export async function executeLayer5(
     synthesis,
     metadata,
   };
+}
+
+// ============================================================
+// MULTI-OUTCOME LAYER 5: DIRICHLET CALIBRATION
+// ============================================================
+
+export interface MultiOutcomeLayer5Context {
+  forecastId: string;
+  reasoningModel: string;
+  outcomes: OutcomeDefinition[];
+  onProgress?: (stage: string, message: string) => void;
+}
+
+// Dirichlet-related mathematical utilities
+
+/**
+ * Compute Dirichlet alpha parameters from probabilities and concentration
+ * Alpha_i = concentration * probability_i
+ */
+function computeDirichletAlphas(
+  probs: Array<{ outcomeId: string; probability: number }>,
+  concentrationSum: number
+): DirichletParameters {
+  const alphas = probs.map((p) => ({
+    outcomeId: p.outcomeId,
+    alpha: Math.max(0.1, concentrationSum * p.probability), // Minimum alpha of 0.1
+  }));
+
+  return {
+    alphas,
+    concentrationSum,
+  };
+}
+
+/**
+ * Compute confidence intervals for each outcome from Dirichlet parameters
+ * Using the marginal Beta distribution for each outcome
+ */
+function computeOutcomeIntervals(
+  dirichletParams: DirichletParameters,
+  ciLevels: { ci50Sigma: number; ci90Sigma: number }
+): OutcomeInterval[] {
+  const totalAlpha = dirichletParams.concentrationSum;
+
+  return dirichletParams.alphas.map((a) => {
+    const alpha = a.alpha;
+    const beta = totalAlpha - alpha;
+
+    // Mean of the marginal Beta distribution
+    const mean = alpha / totalAlpha;
+
+    // Variance of the marginal Beta: alpha*beta / (totalAlpha^2 * (totalAlpha + 1))
+    const variance = (alpha * beta) / (totalAlpha * totalAlpha * (totalAlpha + 1));
+    const stdDev = Math.sqrt(variance);
+
+    // Use normal approximation for confidence intervals (valid for moderate alpha)
+    const ci50Lower = Math.max(0, mean - ciLevels.ci50Sigma * stdDev);
+    const ci50Upper = Math.min(1, mean + ciLevels.ci50Sigma * stdDev);
+    const ci90Lower = Math.max(0, mean - ciLevels.ci90Sigma * stdDev);
+    const ci90Upper = Math.min(1, mean + ciLevels.ci90Sigma * stdDev);
+
+    return {
+      outcomeId: a.outcomeId,
+      pointEstimate: mean,
+      ci50: { lower: ci50Lower, upper: ci50Upper },
+      ci90: { lower: ci90Lower, upper: ci90Upper },
+    };
+  });
+}
+
+/**
+ * Calculate entropy ratio (0 = max entropy/uniform, 1 = deterministic)
+ */
+function calculateEntropyRatio(probs: number[]): number {
+  const n = probs.length;
+  if (n <= 1) return 1;
+
+  // Calculate entropy
+  let entropy = 0;
+  for (const p of probs) {
+    if (p > 0) {
+      entropy -= p * Math.log(p);
+    }
+  }
+
+  // Maximum entropy for n outcomes
+  const maxEntropy = Math.log(n);
+
+  // Return 1 - normalized entropy (so 0 = uniform, 1 = deterministic)
+  return 1 - entropy / maxEntropy;
+}
+
+/**
+ * Build layer progression from all layer outputs
+ */
+function buildLayerProgression(
+  layer1: MultiOutcomeLayer1Output,
+  layer3: MultiOutcomeLayer3Output,
+  layer4: MultiOutcomeLayer4Output | null
+): LayerDistributionProgression[] {
+  const progression: LayerDistributionProgression[] = [];
+
+  // Layer 1 initial distribution
+  progression.push({
+    layer: "Layer 1: Decomposition",
+    distribution: layer1.initialDistribution,
+    majorShift: undefined,
+  });
+
+  // Layer 3 synthesized distribution
+  progression.push({
+    layer: "Layer 3: Debate",
+    distribution: layer3.synthesizedDistribution,
+    majorShift: "After pairwise debate synthesis",
+  });
+
+  // Layer 4 tail-risk adjusted distribution (if available)
+  if (layer4?.tailRiskAdjustedDistribution) {
+    progression.push({
+      layer: "Layer 4: Black Swan",
+      distribution: layer4.tailRiskAdjustedDistribution,
+      majorShift: "After tail risk adjustment",
+    });
+  }
+
+  return progression;
+}
+
+/**
+ * Run calibration synthesis to assess quality and get recommendations
+ */
+async function runMultiOutcomeCalibrationSynthesis(
+  ctx: MultiOutcomeLayer5Context,
+  questionContext: string,
+  layerProgression: LayerDistributionProgression[],
+  finalDistribution: Array<{ id: string; label: string; prob: number; isOther?: boolean }>
+): Promise<{
+  synthesis: CalibrationSynthesisOutput;
+  recommendedConcentration: number;
+  effectiveSampleSize: number;
+  tokens: number;
+}> {
+  debugLog("runMultiOutcomeCalibrationSynthesis", "Starting calibration synthesis");
+
+  ctx.onProgress?.("multi_calibration_synthesis", "Synthesizing calibration...");
+
+  try {
+    // Convert layer progression to simpler format for the prompt
+    const layerProgressionSimple = layerProgression.map((lp) => ({
+      layer: lp.layer,
+      distribution: lp.distribution.outcomes.map((o) => ({
+        id: o.outcomeId,
+        prob: o.probability,
+      })),
+    }));
+
+    const result = await callReasoningModel(
+      ctx.reasoningModel,
+      MULTI_OUTCOME_CALIBRATION_SYSTEM,
+      multiOutcomeCalibrationUser(questionContext, layerProgressionSimple, finalDistribution),
+      {
+        temperature: 0.3,
+        maxTokens: 2048,
+        reasoning: true,
+      }
+    );
+
+    interface RawCalibrationResult {
+      qualityAssessment?: {
+        convergenceLevel?: string;
+        confidencePattern?: string;
+        majorShifts?: string[];
+        overallQuality?: number;
+      };
+      dirichletRecommendation?: {
+        concentrationSum?: number;
+        reasoning?: string;
+        effectiveSampleSize?: number;
+      };
+      calibrationAdjustments?: Array<{
+        outcomeId?: string;
+        adjustmentDirection?: string;
+        adjustmentReason?: string;
+      }>;
+      synthesisNarrative?: string;
+    }
+
+    const parsed = extractJson<RawCalibrationResult>(result.content);
+
+    // Build keyFactors from calibration adjustments
+    const keyFactors = (parsed?.calibrationAdjustments || []).map((adj) => ({
+      factor: adj.adjustmentReason || "Unknown factor",
+      direction: (adj.adjustmentDirection === "increase" ? "increases"
+        : adj.adjustmentDirection === "decrease" ? "decreases"
+        : "uncertain") as "increases" | "decreases" | "uncertain",
+      strength: "moderate" as const,
+    }));
+
+    const synthesis: CalibrationSynthesisOutput = {
+      methodologySummary: parsed?.synthesisNarrative ||
+        `Multi-outcome Dirichlet calibration with concentration sum of ${parsed?.dirichletRecommendation?.concentrationSum || 10}`,
+      keyFactors: keyFactors.length > 0 ? keyFactors : [
+        { factor: "Base rate analysis", direction: "uncertain" as const, strength: "moderate" as const }
+      ],
+      uncertaintySources: parsed?.qualityAssessment?.majorShifts || [
+        "Multi-outcome probability estimation inherent uncertainty"
+      ],
+      confidenceStatement: parsed?.qualityAssessment?.confidencePattern === "well-calibrated"
+        ? "The distribution appears well-calibrated across all outcomes"
+        : `Confidence pattern: ${parsed?.qualityAssessment?.confidencePattern || "moderate uncertainty"}`,
+      caveats: [
+        `Effective sample size: ${parsed?.dirichletRecommendation?.effectiveSampleSize || 10}`,
+        "Probabilities represent AI-synthesized estimates, not ground truth",
+      ],
+    };
+
+    return {
+      synthesis,
+      recommendedConcentration: parsed?.dirichletRecommendation?.concentrationSum || 10,
+      effectiveSampleSize: parsed?.dirichletRecommendation?.effectiveSampleSize || 10,
+      tokens: result.usage.totalTokens,
+    };
+  } catch (error) {
+    debugLog("runMultiOutcomeCalibrationSynthesis", "Synthesis failed, using defaults", error);
+    return {
+      synthesis: {
+        methodologySummary: "Calibration synthesis failed, using default Dirichlet parameters",
+        keyFactors: [
+          { factor: "Default parameters applied", direction: "uncertain" as const, strength: "weak" as const }
+        ],
+        uncertaintySources: ["Synthesis failed - higher uncertainty than normal"],
+        confidenceStatement: "Unable to assess confidence pattern due to synthesis failure",
+        caveats: ["Default Dirichlet concentration of 10 applied", "Results should be interpreted with caution"],
+      },
+      recommendedConcentration: 10,
+      effectiveSampleSize: 10,
+      tokens: 0,
+    };
+  }
+}
+
+/**
+ * Execute Multi-Outcome Layer 5: Dirichlet Calibration
+ *
+ * Phases:
+ * 1. Track distribution evolution across layers
+ * 2. Run calibration synthesis to assess quality
+ * 3. Compute Dirichlet parameters based on recommendation
+ * 4. Calculate per-outcome confidence intervals
+ * 5. Build final output
+ */
+export async function executeMultiOutcomeLayer5(
+  ctx: MultiOutcomeLayer5Context,
+  layer1Output: MultiOutcomeLayer1Output,
+  layer3Output: MultiOutcomeLayer3Output,
+  layer4Output: MultiOutcomeLayer4Output | null
+): Promise<MultiOutcomeLayer5Output> {
+  const startTime = Date.now();
+
+  debugLog("executeMultiOutcomeLayer5", "=== MULTI-OUTCOME LAYER 5 STARTED ===", {
+    forecastId: ctx.forecastId,
+    outcomeCount: ctx.outcomes.length,
+  });
+
+  ctx.onProgress?.("multi_calibration_start", "Starting multi-outcome calibration...");
+
+  // Phase 1: Build layer progression
+  const layerProgression = buildLayerProgression(layer1Output, layer3Output, layer4Output);
+
+  debugLog("executeMultiOutcomeLayer5", "Layer progression built", {
+    layerCount: layerProgression.length,
+  });
+
+  // Get final distribution from Layer 4 (or Layer 3 if Black Swan was skipped)
+  const finalProbs = layer4Output?.tailRiskAdjustedDistribution?.outcomes
+    ?? layer3Output.synthesizedDistribution.outcomes;
+  const questionContext = layer1Output.parsedQuestion.clarifiedQuestion;
+
+  // Build distribution info for synthesis
+  const finalDistributionInfo = finalProbs.map((o) => {
+    const def = ctx.outcomes.find((d) => d.id === o.outcomeId);
+    return {
+      id: o.outcomeId,
+      label: def?.label || o.outcomeId,
+      prob: o.probability,
+      isOther: def?.isOther || false,
+    };
+  });
+
+  // Phase 2: Run calibration synthesis
+  const {
+    synthesis,
+    recommendedConcentration,
+    effectiveSampleSize,
+    tokens: synthesisTokens,
+  } = await runMultiOutcomeCalibrationSynthesis(
+    ctx,
+    questionContext,
+    layerProgression,
+    finalDistributionInfo
+  );
+
+  debugLog("executeMultiOutcomeLayer5", "Calibration synthesis complete", {
+    recommendedConcentration,
+    effectiveSampleSize,
+  });
+
+  // Phase 3: Compute Dirichlet parameters
+  const dirichletParams = computeDirichletAlphas(finalProbs, recommendedConcentration);
+
+  debugLog("executeMultiOutcomeLayer5", "Dirichlet parameters computed", {
+    concentrationSum: dirichletParams.concentrationSum,
+    alphas: dirichletParams.alphas.map((a) => ({ id: a.outcomeId, alpha: a.alpha.toFixed(2) })),
+  });
+
+  // Phase 4: Calculate per-outcome confidence intervals
+  const outcomeIntervals = computeOutcomeIntervals(dirichletParams, {
+    ci50Sigma: CONFIG.ci50Sigma,
+    ci90Sigma: CONFIG.ci90Sigma,
+  });
+
+  debugLog("executeMultiOutcomeLayer5", "Confidence intervals computed", {
+    intervals: outcomeIntervals.map((oi) => ({
+      id: oi.outcomeId,
+      point: (oi.pointEstimate * 100).toFixed(1) + "%",
+      ci90: `[${(oi.ci90.lower * 100).toFixed(1)}%, ${(oi.ci90.upper * 100).toFixed(1)}%]`,
+    })),
+  });
+
+  // Phase 5: Build final output
+  const entropyRatio = calculateEntropyRatio(finalProbs.map((p) => p.probability));
+
+  // Calculate overconfidence adjustment based on Dirichlet analysis
+  const avgCI90Width = outcomeIntervals.reduce(
+    (sum, oi) => sum + (oi.ci90.upper - oi.ci90.lower),
+    0
+  ) / outcomeIntervals.length;
+  const overconfidenceAdjustment = avgCI90Width < 0.1 ? 0.05 : 0; // Widen if too narrow
+
+  const calibrationMetrics: MultiOutcomeCalibrationMetrics = {
+    effectiveSampleSize,
+    overconfidenceAdjustment,
+    entropyRatio,
+  };
+
+  // Apply any overconfidence adjustment to final distribution
+  const finalDistribution: ProbabilityDistribution = {
+    outcomes: normalizeDistributionWithOther(finalProbs, overconfidenceAdjustment, ctx.outcomes),
+  };
+
+  const totalDuration = Date.now() - startTime;
+
+  const output: MultiOutcomeLayer5Output = {
+    finalDistribution,
+    dirichletParams,
+    outcomeIntervals,
+    calibrationMetrics,
+    layerProgression,
+    synthesis,
+    metadata: {
+      aggregationDurationMs: 0,
+      calibrationDurationMs: totalDuration,
+      synthesisTokensUsed: synthesisTokens,
+      totalDurationMs: totalDuration,
+      stepsCompleted: [
+        "layer_progression_build",
+        "calibration_synthesis",
+        "dirichlet_computation",
+        "confidence_intervals",
+        "final_aggregation",
+      ],
+    },
+  };
+
+  debugLog("executeMultiOutcomeLayer5", "=== MULTI-OUTCOME LAYER 5 COMPLETE ===", {
+    durationMs: totalDuration,
+    finalDistribution: output.finalDistribution.outcomes.map((o) => ({
+      id: o.outcomeId,
+      prob: (o.probability * 100).toFixed(1) + "%",
+    })),
+  });
+
+  ctx.onProgress?.("multi_layer5_complete", "Multi-outcome calibration complete");
+
+  return output;
+}
+
+/**
+ * Apply overconfidence adjustment by shifting probability to "Other"
+ */
+function normalizeDistributionWithOther(
+  probs: Array<{ outcomeId: string; probability: number; confidence?: number }>,
+  overconfidenceAdjustment: number,
+  outcomes: OutcomeDefinition[]
+): Array<{ outcomeId: string; probability: number; confidence: number }> {
+  if (overconfidenceAdjustment <= 0) {
+    return probs.map((p) => ({
+      outcomeId: p.outcomeId,
+      probability: p.probability,
+      confidence: p.confidence || 0.7,
+    }));
+  }
+
+  // Find the "Other" outcome
+  const otherOutcome = outcomes.find((o) => o.isOther);
+  if (!otherOutcome) {
+    return probs.map((p) => ({
+      outcomeId: p.outcomeId,
+      probability: p.probability,
+      confidence: p.confidence || 0.7,
+    }));
+  }
+
+  // Shift some probability to "Other"
+  return probs.map((p) => {
+    if (p.outcomeId === otherOutcome.id) {
+      return {
+        outcomeId: p.outcomeId,
+        probability: Math.min(0.5, p.probability + overconfidenceAdjustment),
+        confidence: 0.6,
+      };
+    }
+    // Reduce non-Other probabilities proportionally
+    const reduction = overconfidenceAdjustment / (probs.length - 1);
+    return {
+      outcomeId: p.outcomeId,
+      probability: Math.max(0.01, p.probability - reduction),
+      confidence: 0.7,
+    };
+  });
 }

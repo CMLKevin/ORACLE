@@ -25,6 +25,7 @@ import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -52,8 +53,15 @@ interface ForecastListResponse {
     statusQuo: string;
     status: ForecastStatus;
     currentLayer: number;
+    questionType?: "binary" | "multi_outcome";
+    outcomeCount?: number;
     pointEstimate: number | null;
     ci90: [number, number] | null;
+    topOutcome?: {
+      id: string;
+      label: string;
+      probability: number;
+    } | null;
     completedAt: string | null;
   }>;
   pagination?: {
@@ -125,7 +133,8 @@ export default function HistoryPage() {
     },
   });
 
-  const allForecasts = response?.data || [];
+  // Memoize allForecasts to avoid creating new array reference on every render
+  const allForecasts = useMemo(() => response?.data || [], [response?.data]);
 
   // Apply filters and sorting
   const filteredForecasts = useMemo(() => {
@@ -287,8 +296,15 @@ function ForecastCard({
     statusQuo: string;
     status: ForecastStatus;
     currentLayer: number;
+    questionType?: "binary" | "multi_outcome";
+    outcomeCount?: number;
     pointEstimate: number | null;
     ci90: [number, number] | null;
+    topOutcome?: {
+      id: string;
+      label: string;
+      probability: number;
+    } | null;
     completedAt: string | null;
   };
   onDelete: () => void;
@@ -333,6 +349,24 @@ function ForecastCard({
               </div>
             )}
 
+            {/* Multi-outcome Result Preview */}
+            {forecast.status === "COMPLETED" &&
+              forecast.pointEstimate === null &&
+              forecast.topOutcome && (
+                <div className="text-right shrink-0">
+                  <p className="text-sm font-semibold">{forecast.topOutcome.label}</p>
+                  <p className="text-lg font-bold">
+                    {formatProbability(forecast.topOutcome.probability)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Top outcome
+                    {forecast.outcomeCount && forecast.outcomeCount > 0
+                      ? ` of ${forecast.outcomeCount}`
+                      : ""}
+                  </p>
+                </div>
+              )}
+
             {/* Running State */}
             {forecast.status === "RUNNING" && (
               <div className="flex items-center gap-2 text-amber-500 shrink-0">
@@ -372,7 +406,9 @@ function ForecastCard({
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter>
-                <Button variant="outline">Cancel</Button>
+                <DialogClose asChild>
+                  <Button variant="outline">Cancel</Button>
+                </DialogClose>
                 <Button
                   variant="destructive"
                   onClick={onDelete}

@@ -15,6 +15,14 @@ import {
   PreMortemOutput,
   BayesianUpdate,
   ConvergenceMetrics,
+  // Multi-outcome types
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer2Output,
+  MultiOutcomeLayer3Output,
+  PairwiseComparison,
+  ProbabilityDistribution,
+  normalizeProbabilities,
+  OutcomeDefinition,
 } from "./types";
 import {
   AGENT_PERSONAS,
@@ -28,7 +36,14 @@ import {
   bayesianUpdateUser,
   findMostDifferentAgent,
   calculateConsensus,
+  // Multi-outcome prompts
+  PAIRWISE_ADVOCATE_SYSTEM,
+  pairwiseAdvocateUser,
+  PAIRWISE_JUDGE_SYSTEM,
+  pairwiseJudgeUser,
+  generateComparisonPairs,
 } from "./prompts";
+import { bradleyTerrySynthesis, checkPairwiseConsistency } from "./probability-utils";
 
 // ============================================================
 // Debug Logging
@@ -805,6 +820,347 @@ export async function executeLayer3(
   });
 
   ctx.onProgress?.("layer3_complete", `Debate complete in ${(totalDuration / 1000).toFixed(1)}s`);
+
+  return output;
+}
+
+// ============================================================
+// Multi-Outcome Layer 3: Pairwise Debate Implementation
+// ============================================================
+
+export interface MultiOutcomeLayer3Context {
+  reasoningModel: string;
+  outcomes: OutcomeDefinition[]; // Full outcome definitions with isOther, order, etc.
+  onProgress?: (stage: string, message: string) => void;
+}
+
+interface AdvocateResponse {
+  mainArgument: string;
+  supportingPoints: string[];
+  counterToOpposition?: string;
+  oddsRatio: number;
+  confidence: number;
+}
+
+interface JudgeResponse {
+  winningOutcome: string;
+  oddsRatio: number;
+  strengthOfPreference: string;
+  keyReasonForDecision: string;
+  qualityAssessment: {
+    outcomeAArguments: number;
+    outcomeBArguments: number;
+  };
+  uncertaintyNotes: string[];
+}
+
+// Conduct a single pairwise debate between two outcomes
+async function conductPairwiseDebate(
+  ctx: MultiOutcomeLayer3Context,
+  outcomeA: { id: string; label: string; currentProb: number },
+  outcomeB: { id: string; label: string; currentProb: number },
+  questionContext: string
+): Promise<PairwiseComparison> {
+  const startTime = Date.now();
+
+  debugLog("conductPairwiseDebate", `Starting debate: ${outcomeA.id} vs ${outcomeB.id}`);
+
+  // Round 1: Advocate A argues for outcome A
+  const advocateAResult = await callReasoningModel(
+    ctx.reasoningModel,
+    PAIRWISE_ADVOCATE_SYSTEM,
+    pairwiseAdvocateUser(outcomeA, outcomeB, questionContext, "A"),
+    { reasoning: true, temperature: CONFIG.temperature }
+  );
+
+  const advocateAParsed = extractJson<AdvocateResponse>(advocateAResult.content);
+  if (!advocateAParsed) {
+    debugError("conductPairwiseDebate", `Advocate A failed for ${outcomeA.id}`);
+    throw new Layer3Error(`Advocate A failed for ${outcomeA.id}`, "pairwise_debate", 1, true);
+  }
+
+  // Round 2: Advocate B argues for outcome B (with A's arguments)
+  const advocateBResult = await callReasoningModel(
+    ctx.reasoningModel,
+    PAIRWISE_ADVOCATE_SYSTEM,
+    pairwiseAdvocateUser(
+      outcomeA,
+      outcomeB,
+      questionContext,
+      "B",
+      advocateAParsed.mainArgument
+    ),
+    { reasoning: true, temperature: CONFIG.temperature }
+  );
+
+  const advocateBParsed = extractJson<AdvocateResponse>(advocateBResult.content);
+  if (!advocateBParsed) {
+    debugError("conductPairwiseDebate", `Advocate B failed for ${outcomeB.id}`);
+    throw new Layer3Error(`Advocate B failed for ${outcomeB.id}`, "pairwise_debate", 2, true);
+  }
+
+  // Round 3: Judge evaluates both arguments
+  const judgeResult = await callReasoningModel(
+    ctx.reasoningModel,
+    PAIRWISE_JUDGE_SYSTEM,
+    pairwiseJudgeUser(
+      outcomeA,
+      outcomeB,
+      questionContext,
+      [advocateAParsed.mainArgument, ...advocateAParsed.supportingPoints],
+      [advocateBParsed.mainArgument, ...advocateBParsed.supportingPoints]
+    ),
+    { reasoning: true, temperature: CONFIG.temperature }
+  );
+
+  const judgeParsed = extractJson<JudgeResponse>(judgeResult.content);
+  if (!judgeParsed) {
+    debugError("conductPairwiseDebate", `Judge failed for ${outcomeA.id} vs ${outcomeB.id}`);
+    throw new Layer3Error(`Judge failed for ${outcomeA.id} vs ${outcomeB.id}`, "pairwise_debate", 3, true);
+  }
+
+  // Build the pairwise comparison result matching the schema
+  const pairwiseResult: PairwiseComparison = {
+    id: `${outcomeA.id}-vs-${outcomeB.id}`,
+    outcomeA: outcomeA.id,
+    outcomeB: outcomeB.id,
+    rounds: [
+      {
+        roundNumber: 1,
+        advocateA: {
+          argument: `${advocateAParsed.mainArgument}\n\nSupporting points:\n${advocateAParsed.supportingPoints.map((p, i) => `${i + 1}. ${p}`).join("\n")}`,
+          evidenceCited: advocateAParsed.supportingPoints,
+          strengthScore: advocateAParsed.confidence,
+        },
+        advocateB: {
+          argument: `${advocateBParsed.mainArgument}\n\nSupporting points:\n${advocateBParsed.supportingPoints.map((p, i) => `${i + 1}. ${p}`).join("\n")}`,
+          evidenceCited: advocateBParsed.supportingPoints,
+          strengthScore: advocateBParsed.confidence,
+        },
+        judgeAssessment: {
+          relativeOdds: judgeParsed.oddsRatio,
+          confidence: (judgeParsed.qualityAssessment.outcomeAArguments + judgeParsed.qualityAssessment.outcomeBArguments) / 2,
+          reasoning: judgeParsed.keyReasonForDecision,
+        },
+      },
+    ],
+    finalRelativeOdds: judgeParsed.oddsRatio,
+    convergenceAchieved: true, // Single round, so we consider it converged
+  };
+
+  debugLog("conductPairwiseDebate", `Debate complete: ${outcomeA.id} vs ${outcomeB.id}`, {
+    winner: judgeParsed.winningOutcome,
+    oddsRatio: judgeParsed.oddsRatio,
+    strength: judgeParsed.strengthOfPreference,
+    durationMs: Date.now() - startTime,
+  });
+
+  return pairwiseResult;
+}
+
+// Build odds matrix from pairwise comparisons
+function buildOddsMatrix(
+  outcomes: Array<{ id: string }>,
+  comparisons: PairwiseComparison[]
+): Map<string, Map<string, number>> {
+  const matrix = new Map<string, Map<string, number>>();
+
+  // Initialize matrix
+  for (const outcome of outcomes) {
+    matrix.set(outcome.id, new Map<string, number>());
+    for (const other of outcomes) {
+      if (outcome.id !== other.id) {
+        matrix.get(outcome.id)!.set(other.id, 1.0); // Default equal odds
+      }
+    }
+  }
+
+  // Fill in from comparisons
+  // finalRelativeOdds > 1 means A is favored, < 1 means B is favored
+  for (const comp of comparisons) {
+    const aRow = matrix.get(comp.outcomeA);
+    const bRow = matrix.get(comp.outcomeB);
+
+    if (aRow && bRow) {
+      // finalRelativeOdds represents P(A)/P(B)
+      aRow.set(comp.outcomeB, comp.finalRelativeOdds);
+      bRow.set(comp.outcomeA, 1 / comp.finalRelativeOdds);
+    }
+  }
+
+  return matrix;
+}
+
+// Main multi-outcome Layer 3 execution
+export async function executeMultiOutcomeLayer3(
+  ctx: MultiOutcomeLayer3Context,
+  layer1Output: MultiOutcomeLayer1Output,
+  layer2Output: MultiOutcomeLayer2Output
+): Promise<MultiOutcomeLayer3Output> {
+  const startTime = Date.now();
+
+  // Use full outcome definitions from context
+  const outcomeDefinitions = ctx.outcomes;
+
+  // Create outcomes with current probabilities for debate context
+  const outcomesWithProbs = layer2Output.aggregatedDistribution.outcomes.map((o) => {
+    const fullDef = outcomeDefinitions.find((def) => def.id === o.outcomeId);
+    return {
+      id: o.outcomeId,
+      label: fullDef?.label ?? o.outcomeId,
+      currentProb: o.probability,
+    };
+  });
+
+  const questionContext = layer1Output.parsedQuestion.clarifiedQuestion;
+
+  debugLog("executeMultiOutcomeLayer3", "=== MULTI-OUTCOME LAYER 3 STARTED ===", {
+    outcomeCount: outcomeDefinitions.length,
+    reasoningModel: ctx.reasoningModel,
+  });
+
+  // Generate all pairs using outcomes with probability info
+  const pairs = generateComparisonPairs(outcomesWithProbs);
+  const pairCount = pairs.length;
+
+  debugLog("executeMultiOutcomeLayer3", `Generated ${pairCount} pairwise comparisons`);
+  ctx.onProgress?.("pairwise_start", `Starting ${pairCount} pairwise debates...`);
+
+  // Run debates in batches of 4 for efficiency
+  const BATCH_SIZE = 4;
+  const comparisons: PairwiseComparison[] = [];
+  const failed: { pairId: string; error: string }[] = [];
+
+  for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
+    const batch = pairs.slice(i, i + BATCH_SIZE);
+    const batchNum = Math.floor(i / BATCH_SIZE) + 1;
+    const totalBatches = Math.ceil(pairs.length / BATCH_SIZE);
+
+    ctx.onProgress?.("pairwise_batch", `Debate batch ${batchNum}/${totalBatches}...`);
+
+    const results = await Promise.allSettled(
+      batch.map((pair) =>
+        conductPairwiseDebate(
+          ctx,
+          { ...pair.outcomeA, currentProb: outcomesWithProbs.find((o) => o.id === pair.outcomeA.id)?.currentProb || 0 },
+          { ...pair.outcomeB, currentProb: outcomesWithProbs.find((o) => o.id === pair.outcomeB.id)?.currentProb || 0 },
+          questionContext
+        )
+      )
+    );
+
+    for (let j = 0; j < results.length; j++) {
+      const result = results[j];
+      const pair = batch[j];
+      const pairId = `${pair.outcomeA.id}-${pair.outcomeB.id}`;
+
+      if (result.status === "fulfilled") {
+        comparisons.push(result.value);
+      } else {
+        failed.push({
+          pairId,
+          error: result.reason?.message || "Unknown error",
+        });
+        debugError("executeMultiOutcomeLayer3", `Debate failed: ${pairId}`, result.reason);
+      }
+    }
+  }
+
+  debugLog("executeMultiOutcomeLayer3", "Pairwise debates complete", {
+    successful: comparisons.length,
+    failed: failed.length,
+  });
+
+  // Check if we have enough comparisons
+  if (comparisons.length < pairCount / 2) {
+    throw new Layer3Error(
+      `Insufficient pairwise comparisons: ${comparisons.length}/${pairCount}`,
+      "pairwise_debate",
+      1, // Round 1 as default for general failures
+      false // Not recoverable
+    );
+  }
+
+  // Build odds matrix from comparisons
+  const oddsMatrixObj: Record<string, Record<string, number>> = {};
+  const outcomeIds = outcomeDefinitions.map((o) => o.id);
+
+  // Initialize matrix with default odds of 1.0
+  for (const id of outcomeIds) {
+    oddsMatrixObj[id] = {};
+    for (const otherId of outcomeIds) {
+      if (id !== otherId) {
+        oddsMatrixObj[id][otherId] = 1.0;
+      }
+    }
+  }
+
+  // Fill in from pairwise comparisons
+  for (const comp of comparisons) {
+    oddsMatrixObj[comp.outcomeA][comp.outcomeB] = comp.finalRelativeOdds;
+    oddsMatrixObj[comp.outcomeB][comp.outcomeA] = 1 / comp.finalRelativeOdds;
+  }
+
+  // Check consistency (returns a number 0-1, where 1 is perfectly consistent)
+  const consistencyScore = checkPairwiseConsistency(comparisons, outcomeDefinitions);
+
+  debugLog("executeMultiOutcomeLayer3", "Consistency check", {
+    consistencyScore,
+    isHighlyConsistent: consistencyScore > 0.8,
+  });
+
+  // Synthesize using Bradley-Terry
+  ctx.onProgress?.("synthesis", "Synthesizing distribution via Bradley-Terry...");
+
+  const synthesizedDistribution = bradleyTerrySynthesis(comparisons, outcomeDefinitions);
+
+  debugLog("executeMultiOutcomeLayer3", "Bradley-Terry synthesis complete", {
+    distribution: synthesizedDistribution.outcomes.map((o) => ({
+      id: o.outcomeId,
+      prob: (o.probability * 100).toFixed(1) + "%",
+    })),
+  });
+
+  // Analyze the "Other" outcome if present
+  const otherOutcome = outcomeDefinitions.find((o) => o.isOther);
+  const otherAnalysis = otherOutcome
+    ? {
+        totalOtherProbability:
+          synthesizedDistribution.outcomes.find((o) => o.outcomeId === otherOutcome.id)
+            ?.probability ?? 0,
+        mainContributors: ["Unexpected scenarios", "Unmodeled factors"],
+        reasoning: "Represents probability mass for outcomes not explicitly enumerated",
+      }
+    : undefined;
+
+  const totalDurationMs = Date.now() - startTime;
+
+  const output: MultiOutcomeLayer3Output = {
+    pairwiseComparisons: comparisons,
+    oddsMatrix: oddsMatrixObj,
+    synthesizedDistribution,
+    synthesisMethod: "bradley_terry",
+    consistencyScore,
+    otherOutcomeAnalysis: otherAnalysis,
+    metadata: {
+      // Using binary Layer3 metadata schema - adapting for pairwise context
+      round1DurationMs: Math.floor(totalDurationMs * 0.33), // Advocate A phase
+      round2DurationMs: Math.floor(totalDurationMs * 0.33), // Advocate B phase
+      round3DurationMs: Math.floor(totalDurationMs * 0.34), // Judge phase
+      totalDurationMs,
+      tokensUsed: 0, // Would need to track from API calls
+      successfulAgents: comparisons.length,
+      failedAgents: failed.length,
+    },
+  };
+
+  debugLog("executeMultiOutcomeLayer3", "=== MULTI-OUTCOME LAYER 3 COMPLETE ===", {
+    durationMs: Date.now() - startTime,
+    comparisons: comparisons.length,
+    consistencyScore,
+  });
+
+  ctx.onProgress?.("layer3_complete", "Pairwise debate complete");
 
   return output;
 }

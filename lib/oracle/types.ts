@@ -1308,3 +1308,506 @@ export function safeParseLayer5Output(
 ): { success: true; data: Layer5Output } | { success: false; error: z.ZodError } {
   return Layer5OutputSchema.safeParse(data);
 }
+
+// ============================================================
+// MULTI-OUTCOME FORECASTING TYPES
+// ============================================================
+
+// ============================================================
+// Multi-Outcome: Core Foundation Types
+// ============================================================
+
+export const QuestionTypeSchema = z.enum(["binary", "multi_outcome"]);
+export type QuestionType = z.infer<typeof QuestionTypeSchema>;
+
+export const OutcomeDefinitionSchema = z.object({
+  id: z.string(),
+  label: z.string().min(1).max(200),
+  description: z.string().optional(),
+  isOther: z.boolean().default(false),
+  order: z.number().int().min(0),
+});
+export type OutcomeDefinition = z.infer<typeof OutcomeDefinitionSchema>;
+
+export const OutcomeConfigSchema = z.object({
+  questionType: QuestionTypeSchema,
+  outcomes: z.array(OutcomeDefinitionSchema).min(2).max(8),
+}).refine(
+  (data) => {
+    if (data.questionType === "multi_outcome") {
+      const otherCount = data.outcomes.filter(o => o.isOther).length;
+      return otherCount === 1;
+    }
+    return true;
+  },
+  { message: "Multi-outcome questions must have exactly one 'Other' outcome" }
+);
+export type OutcomeConfig = z.infer<typeof OutcomeConfigSchema>;
+
+// Single outcome probability with confidence
+export const OutcomeProbabilitySchema = z.object({
+  outcomeId: z.string(),
+  probability: z.number().min(0).max(1),
+  confidence: z.number().min(0).max(1),
+  reasoning: z.string().optional(),
+});
+export type OutcomeProbability = z.infer<typeof OutcomeProbabilitySchema>;
+
+// Full distribution across all outcomes (must sum to 1)
+export const ProbabilityDistributionSchema = z.object({
+  outcomes: z.array(OutcomeProbabilitySchema),
+  entropyScore: z.number().optional(),
+  dominantOutcome: z.string().optional(),
+}).refine(
+  (data) => {
+    const sum = data.outcomes.reduce((acc, o) => acc + o.probability, 0);
+    return Math.abs(sum - 1.0) < 0.01; // Allow small floating point error
+  },
+  { message: "Probabilities must sum to 1.0" }
+);
+export type ProbabilityDistribution = z.infer<typeof ProbabilityDistributionSchema>;
+
+// ============================================================
+// Multi-Outcome: Layer 1 Decomposition Types
+// ============================================================
+
+export const OutcomeReferenceClassSchema = z.object({
+  description: z.string(),
+  historicalRate: z.number().min(0).max(1),
+  sampleSize: z.number().optional(),
+  relevanceScore: z.number().min(0).max(1),
+  source: z.string().optional(),
+  url: z.string().optional(),
+});
+export type OutcomeReferenceClass = z.infer<typeof OutcomeReferenceClassSchema>;
+
+export const OutcomeBaseRateSchema = z.object({
+  outcomeId: z.string(),
+  baseRate: z.number().min(0).max(1),
+  referenceClasses: z.array(OutcomeReferenceClassSchema),
+  reasoning: z.string(),
+  researchQueries: z.array(z.string()).optional(),
+});
+export type OutcomeBaseRate = z.infer<typeof OutcomeBaseRateSchema>;
+
+export const SharedFactorSchema = z.object({
+  factor: z.string(),
+  affectedOutcomes: z.array(z.string()),
+  direction: z.enum(["increases", "decreases", "mixed"]),
+  magnitude: z.enum(["low", "medium", "high"]),
+  reasoning: z.string().optional(),
+});
+export type SharedFactor = z.infer<typeof SharedFactorSchema>;
+
+export const MultiOutcomeSubQuestionSchema = z.object({
+  question: z.string(),
+  relevantOutcomes: z.array(z.string()),
+  importance: z.enum(["critical", "important", "supplementary"]),
+});
+export type MultiOutcomeSubQuestion = z.infer<typeof MultiOutcomeSubQuestionSchema>;
+
+export const MultiOutcomeLayer1OutputSchema = z.object({
+  parsedQuestion: z.object({
+    originalQuestion: z.string(),
+    clarifiedQuestion: z.string(),
+    timeHorizon: z.string(),
+    resolutionCriteria: z.array(z.string()),
+  }),
+  outcomeAnalysis: z.array(OutcomeBaseRateSchema),
+  sharedFactors: z.array(SharedFactorSchema),
+  initialDistribution: ProbabilityDistributionSchema,
+  subQuestions: z.array(MultiOutcomeSubQuestionSchema),
+  researchMetadata: ResearchMetadataSchema.optional(),
+});
+export type MultiOutcomeLayer1Output = z.infer<typeof MultiOutcomeLayer1OutputSchema>;
+
+// ============================================================
+// Multi-Outcome: Layer 2 Swarm Types
+// ============================================================
+
+export const SwarmAgentDistributionSchema = z.object({
+  agentId: z.string(),
+  agentPersona: z.string(),
+  distribution: ProbabilityDistributionSchema,
+  methodology: z.string(),
+  keyAssumptions: z.array(z.string()),
+  confidenceLevel: z.enum(["low", "medium", "high"]),
+});
+export type SwarmAgentDistribution = z.infer<typeof SwarmAgentDistributionSchema>;
+
+export const OutcomeDisagreementSchema = z.object({
+  outcomeId: z.string(),
+  standardDeviation: z.number(),
+  range: z.object({ min: z.number(), max: z.number() }),
+  coefficientOfVariation: z.number(),
+});
+export type OutcomeDisagreement = z.infer<typeof OutcomeDisagreementSchema>;
+
+export const MultiOutcomeAggregateMetricsSchema = z.object({
+  jensenShannonDivergence: z.number(),
+  averageEntropy: z.number(),
+  consensusScore: z.number().min(0).max(1),
+});
+export type MultiOutcomeAggregateMetrics = z.infer<typeof MultiOutcomeAggregateMetricsSchema>;
+
+export const MultiOutcomeLayer2OutputSchema = z.object({
+  agentEstimates: z.array(SwarmAgentDistributionSchema).min(3).max(5),
+  aggregatedDistribution: ProbabilityDistributionSchema,
+  outcomeDisagreement: z.array(OutcomeDisagreementSchema),
+  aggregateMetrics: MultiOutcomeAggregateMetricsSchema,
+  metadata: Layer2MetadataSchema,
+});
+export type MultiOutcomeLayer2Output = z.infer<typeof MultiOutcomeLayer2OutputSchema>;
+
+// ============================================================
+// Multi-Outcome: Layer 3 Pairwise Debate Types
+// ============================================================
+
+export const PairwiseAdvocateArgumentSchema = z.object({
+  argument: z.string(),
+  evidenceCited: z.array(z.string()),
+  strengthScore: z.number().min(0).max(1),
+});
+export type PairwiseAdvocateArgument = z.infer<typeof PairwiseAdvocateArgumentSchema>;
+
+export const PairwiseJudgeAssessmentSchema = z.object({
+  relativeOdds: z.number().positive(), // >1 favors A, <1 favors B
+  confidence: z.number().min(0).max(1),
+  reasoning: z.string(),
+});
+export type PairwiseJudgeAssessment = z.infer<typeof PairwiseJudgeAssessmentSchema>;
+
+export const PairwiseDebateRoundSchema = z.object({
+  roundNumber: z.number().int().positive(),
+  advocateA: PairwiseAdvocateArgumentSchema,
+  advocateB: PairwiseAdvocateArgumentSchema,
+  judgeAssessment: PairwiseJudgeAssessmentSchema,
+});
+export type PairwiseDebateRound = z.infer<typeof PairwiseDebateRoundSchema>;
+
+export const PairwiseComparisonSchema = z.object({
+  id: z.string(),
+  outcomeA: z.string(),
+  outcomeB: z.string(),
+  rounds: z.array(PairwiseDebateRoundSchema),
+  finalRelativeOdds: z.number().positive(),
+  convergenceAchieved: z.boolean(),
+});
+export type PairwiseComparison = z.infer<typeof PairwiseComparisonSchema>;
+
+export const OtherOutcomeAnalysisSchema = z.object({
+  totalOtherProbability: z.number().min(0).max(1),
+  mainContributors: z.array(z.string()),
+  reasoning: z.string().optional(),
+});
+export type OtherOutcomeAnalysis = z.infer<typeof OtherOutcomeAnalysisSchema>;
+
+export const SynthesisMethodSchema = z.enum(["bradley_terry", "eigenvector", "log_linear"]);
+export type SynthesisMethod = z.infer<typeof SynthesisMethodSchema>;
+
+export const MultiOutcomeLayer3OutputSchema = z.object({
+  pairwiseComparisons: z.array(PairwiseComparisonSchema),
+  oddsMatrix: z.record(z.string(), z.record(z.string(), z.number())),
+  synthesizedDistribution: ProbabilityDistributionSchema,
+  synthesisMethod: SynthesisMethodSchema,
+  consistencyScore: z.number().min(0).max(1),
+  otherOutcomeAnalysis: OtherOutcomeAnalysisSchema.optional(),
+  metadata: Layer3MetadataSchema,
+});
+export type MultiOutcomeLayer3Output = z.infer<typeof MultiOutcomeLayer3OutputSchema>;
+
+// ============================================================
+// Multi-Outcome: Layer 4 Black Swan Types
+// ============================================================
+
+export const ProbabilityTransferSchema = z.object({
+  fromOutcome: z.string(),
+  toOutcome: z.string(),
+  transferAmount: z.number().min(0).max(1),
+  triggerCondition: z.string(),
+  likelihood: z.number().min(0).max(1),
+});
+export type ProbabilityTransfer = z.infer<typeof ProbabilityTransferSchema>;
+
+export const MultiOutcomeBlackSwanScenarioSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  category: BlackSwanCategorySchema,
+  probability: z.number().min(0).max(0.3), // Black swans are low probability
+  probabilityTransfers: z.array(ProbabilityTransferSchema),
+  resultingDistribution: ProbabilityDistributionSchema,
+  warningIndicators: z.array(z.string()),
+  whyOftenMissed: z.string().optional(),
+});
+export type MultiOutcomeBlackSwanScenario = z.infer<typeof MultiOutcomeBlackSwanScenarioSchema>;
+
+export const OutcomeCorrelationSchema = z.object({
+  outcome1: z.string(),
+  outcome2: z.string(),
+  correlation: z.number().min(-1).max(1), // Negative = competitive
+  mechanism: z.string(),
+});
+export type OutcomeCorrelation = z.infer<typeof OutcomeCorrelationSchema>;
+
+export const MultiOutcomeLayer4OutputSchema = z.object({
+  scenarios: z.array(MultiOutcomeBlackSwanScenarioSchema),
+  outcomeCorrelations: z.array(OutcomeCorrelationSchema),
+  tailRiskAdjustedDistribution: ProbabilityDistributionSchema,
+  researchFindings: z.object({
+    historicalEvents: z.array(HistoricalEventSchema),
+    expertAnalyses: z.array(ExpertAnalysisSchema),
+  }),
+  metadata: Layer4MetadataSchema,
+});
+export type MultiOutcomeLayer4Output = z.infer<typeof MultiOutcomeLayer4OutputSchema>;
+
+// ============================================================
+// Multi-Outcome: Layer 5 Calibration Types (Dirichlet)
+// ============================================================
+
+export const DirichletAlphaSchema = z.object({
+  outcomeId: z.string(),
+  alpha: z.number().positive(),
+});
+export type DirichletAlpha = z.infer<typeof DirichletAlphaSchema>;
+
+export const DirichletParametersSchema = z.object({
+  alphas: z.array(DirichletAlphaSchema),
+  concentrationSum: z.number().positive(),
+});
+export type DirichletParameters = z.infer<typeof DirichletParametersSchema>;
+
+export const OutcomeIntervalSchema = z.object({
+  outcomeId: z.string(),
+  pointEstimate: z.number().min(0).max(1),
+  ci50: z.object({ lower: z.number(), upper: z.number() }),
+  ci90: z.object({ lower: z.number(), upper: z.number() }),
+});
+export type OutcomeInterval = z.infer<typeof OutcomeIntervalSchema>;
+
+export const MultiOutcomeCalibrationMetricsSchema = z.object({
+  effectiveSampleSize: z.number().positive(),
+  overconfidenceAdjustment: z.number(),
+  entropyRatio: z.number().min(0).max(1),
+});
+export type MultiOutcomeCalibrationMetrics = z.infer<typeof MultiOutcomeCalibrationMetricsSchema>;
+
+export const LayerDistributionProgressionSchema = z.object({
+  layer: z.string(),
+  distribution: ProbabilityDistributionSchema,
+  majorShift: z.string().optional(),
+});
+export type LayerDistributionProgression = z.infer<typeof LayerDistributionProgressionSchema>;
+
+export const MultiOutcomeLayer5OutputSchema = z.object({
+  finalDistribution: ProbabilityDistributionSchema,
+  dirichletParams: DirichletParametersSchema,
+  outcomeIntervals: z.array(OutcomeIntervalSchema),
+  calibrationMetrics: MultiOutcomeCalibrationMetricsSchema,
+  layerProgression: z.array(LayerDistributionProgressionSchema),
+  synthesis: CalibrationSynthesisOutputSchema,
+  metadata: Layer5MetadataSchema,
+});
+export type MultiOutcomeLayer5Output = z.infer<typeof MultiOutcomeLayer5OutputSchema>;
+
+// ============================================================
+// Multi-Outcome: Safe Parse Utilities
+// ============================================================
+
+export function safeParseOutcomeConfig(
+  data: unknown
+): { success: true; data: OutcomeConfig } | { success: false; error: z.ZodError } {
+  return OutcomeConfigSchema.safeParse(data);
+}
+
+export function safeParseProbabilityDistribution(
+  data: unknown
+): { success: true; data: ProbabilityDistribution } | { success: false; error: z.ZodError } {
+  return ProbabilityDistributionSchema.safeParse(data);
+}
+
+export function safeParseMultiOutcomeLayer1Output(
+  data: unknown
+): { success: true; data: MultiOutcomeLayer1Output } | { success: false; error: z.ZodError } {
+  return MultiOutcomeLayer1OutputSchema.safeParse(data);
+}
+
+export function safeParseMultiOutcomeLayer2Output(
+  data: unknown
+): { success: true; data: MultiOutcomeLayer2Output } | { success: false; error: z.ZodError } {
+  return MultiOutcomeLayer2OutputSchema.safeParse(data);
+}
+
+export function safeParseMultiOutcomeLayer3Output(
+  data: unknown
+): { success: true; data: MultiOutcomeLayer3Output } | { success: false; error: z.ZodError } {
+  return MultiOutcomeLayer3OutputSchema.safeParse(data);
+}
+
+export function safeParseMultiOutcomeLayer4Output(
+  data: unknown
+): { success: true; data: MultiOutcomeLayer4Output } | { success: false; error: z.ZodError } {
+  return MultiOutcomeLayer4OutputSchema.safeParse(data);
+}
+
+export function safeParseMultiOutcomeLayer5Output(
+  data: unknown
+): { success: true; data: MultiOutcomeLayer5Output } | { success: false; error: z.ZodError } {
+  return MultiOutcomeLayer5OutputSchema.safeParse(data);
+}
+
+// ============================================================
+// Multi-Outcome: Type Guards
+// ============================================================
+
+export function isBinaryForecast(questionType: string): questionType is "binary" {
+  return questionType === "binary";
+}
+
+export function isMultiOutcomeForecast(questionType: string): questionType is "multi_outcome" {
+  return questionType === "multi_outcome";
+}
+
+export function isBinaryDistribution(dist: unknown): dist is Layer5FinalDistribution {
+  return (
+    typeof dist === "object" &&
+    dist !== null &&
+    "pointEstimate" in dist &&
+    typeof (dist as Record<string, unknown>).pointEstimate === "number"
+  );
+}
+
+export function isMultiOutcomeDistribution(dist: unknown): dist is ProbabilityDistribution {
+  return (
+    typeof dist === "object" &&
+    dist !== null &&
+    "outcomes" in dist &&
+    Array.isArray((dist as Record<string, unknown>).outcomes)
+  );
+}
+
+// ============================================================
+// Multi-Outcome: Utility Functions
+// ============================================================
+
+/**
+ * Normalize an array of probabilities to sum to 1.0
+ */
+export function normalizeProbabilities(
+  probs: { outcomeId: string; probability: number }[]
+): OutcomeProbability[] {
+  const sum = probs.reduce((acc, p) => acc + p.probability, 0);
+  if (sum === 0) {
+    // Equal distribution if all zero
+    const equalProb = 1 / probs.length;
+    return probs.map(p => ({
+      outcomeId: p.outcomeId,
+      probability: equalProb,
+      confidence: 0.5,
+    }));
+  }
+  return probs.map(p => ({
+    outcomeId: p.outcomeId,
+    probability: p.probability / sum,
+    confidence: 0.7,
+  }));
+}
+
+/**
+ * Calculate Shannon entropy of a probability distribution
+ */
+export function calculateEntropy(distribution: ProbabilityDistribution): number {
+  return -distribution.outcomes.reduce((sum, o) => {
+    if (o.probability <= 0) return sum;
+    return sum + o.probability * Math.log2(o.probability);
+  }, 0);
+}
+
+/**
+ * Calculate maximum possible entropy for N outcomes
+ */
+export function maxEntropy(numOutcomes: number): number {
+  return Math.log2(numOutcomes);
+}
+
+/**
+ * Generate all pairwise combinations of outcomes
+ */
+export function generateAllPairs(
+  outcomes: OutcomeDefinition[]
+): [OutcomeDefinition, OutcomeDefinition][] {
+  const pairs: [OutcomeDefinition, OutcomeDefinition][] = [];
+  for (let i = 0; i < outcomes.length; i++) {
+    for (let j = i + 1; j < outcomes.length; j++) {
+      pairs.push([outcomes[i], outcomes[j]]);
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Calculate number of pairwise comparisons needed
+ */
+export function pairwiseComparisonCount(numOutcomes: number): number {
+  return (numOutcomes * (numOutcomes - 1)) / 2;
+}
+
+// ============================================================
+// Enhanced SafeParse with Logging
+// ============================================================
+
+import {
+  logZodValidationError,
+  createLogContext,
+  type LLMParseContext,
+} from "./llm-error-logger";
+
+export interface SafeParseOptions {
+  context: LLMParseContext;
+  rawContent?: string;
+  logOnError?: boolean;
+}
+
+export type SafeParseResultWithLogging<T> =
+  | { success: true; data: T }
+  | { success: false; error: z.ZodError; logged: boolean };
+
+/**
+ * Generic safeParse wrapper with comprehensive error logging
+ * Use this in layer files for detailed error tracking
+ */
+export function safeParseWithLogging<T>(
+  schema: z.ZodType<T>,
+  data: unknown,
+  options: SafeParseOptions
+): SafeParseResultWithLogging<T> {
+  const result = schema.safeParse(data);
+
+  if (!result.success) {
+    if (options.logOnError !== false) {
+      logZodValidationError(options.context, result.error, data, options.rawContent);
+    }
+    return { success: false, error: result.error, logged: options.logOnError !== false };
+  }
+
+  return { success: true, data: result.data };
+}
+
+/**
+ * Create a logged version of any safeParse function
+ * Returns the original result type for backward compatibility
+ */
+export function withLogging<T>(
+  parseResult: { success: true; data: T } | { success: false; error: z.ZodError },
+  options: SafeParseOptions,
+  data?: unknown
+): { success: true; data: T } | { success: false; error: z.ZodError } {
+  if (!parseResult.success && options.logOnError !== false) {
+    logZodValidationError(options.context, parseResult.error, data, options.rawContent);
+  }
+  return parseResult;
+}
+
+// Re-export context creator for convenience
+export { createLogContext, type LLMParseContext } from "./llm-error-logger";

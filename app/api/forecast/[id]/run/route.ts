@@ -1,6 +1,87 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { runForecastPipeline, getForecastForPipeline } from "@/lib/oracle/pipeline";
+import {
+  runForecastPipeline,
+  runMultiOutcomeForecastPipeline,
+  getForecastForPipeline,
+  type OutcomeDefinition,
+} from "@/lib/oracle/pipeline";
+
+/**
+ * Safely parse and validate outcomes from JSON string
+ */
+function parseOutcomes(outcomesJson: string): OutcomeDefinition[] | null {
+  try {
+    const parsed = JSON.parse(outcomesJson);
+
+    // Validate it's an array
+    if (!Array.isArray(parsed)) {
+      console.error("Outcomes is not an array");
+      return null;
+    }
+
+    if (parsed.length < 2 || parsed.length > 8) {
+      console.error("Invalid outcomes count:", parsed.length);
+      return null;
+    }
+
+    const ids = new Set<string>();
+    let otherCount = 0;
+
+    // Validate each outcome has required fields
+    for (const outcome of parsed) {
+      if (
+        typeof outcome?.id !== "string" ||
+        !outcome.id.trim() ||
+        typeof outcome?.label !== "string" ||
+        !outcome.label.trim() ||
+        typeof outcome?.order !== "number" ||
+        !Number.isInteger(outcome.order) ||
+        typeof outcome?.isOther !== "boolean"
+      ) {
+        console.error("Invalid outcome structure:", outcome);
+        return null;
+      }
+
+      if (ids.has(outcome.id)) {
+        console.error("Duplicate outcome ID:", outcome.id);
+        return null;
+      }
+      ids.add(outcome.id);
+
+      if (outcome.isOther) {
+        otherCount += 1;
+      }
+    }
+
+    if (otherCount !== 1) {
+      console.error("Invalid Other outcome count:", otherCount);
+      return null;
+    }
+
+    return parsed as OutcomeDefinition[];
+  } catch (error) {
+    console.error("Failed to parse outcomes JSON:", error);
+    return null;
+  }
+}
+
+/**
+ * Update forecast status to FAILED with error message
+ */
+async function markForecastFailed(id: string, errorMessage: string): Promise<void> {
+  try {
+    await db.forecast.update({
+      where: { id },
+      data: {
+        status: "FAILED",
+        errorMessage: errorMessage.slice(0, 1000), // Limit error message length
+      },
+    });
+  } catch (dbError) {
+    console.error(`Failed to update forecast ${id} status to FAILED:`, dbError);
+  }
+}
 
 export async function POST(
   request: NextRequest,
@@ -36,25 +117,75 @@ export async function POST(
       );
     }
 
-    // Start pipeline in background (non-blocking)
-    // Note: In production, this should use a job queue (Bull/Redis, etc.)
-    // For Phase 2, we run directly but don't await
-    runForecastPipeline(
-      id,
-      forecast.statusQuo,
-      forecast.resolutionConditions,
-      forecast.webResearchModel,
-      forecast.reasoningModel,
-      { enableBlackSwan: forecast.enableBlackSwan }
-    ).catch((error) => {
-      console.error(`Pipeline failed for forecast ${id}:`, error);
-    });
+    // Determine pipeline type based on questionType
+    const isMultiOutcome = forecast.questionType === "multi_outcome";
+
+    if (isMultiOutcome) {
+      if (!forecast.outcomes) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "INVALID_OUTCOMES",
+              message: "Missing outcomes configuration for multi-outcome forecast",
+            },
+          },
+          { status: 400 }
+        );
+      }
+
+      // Parse and validate outcomes from JSON string
+      const outcomes = parseOutcomes(forecast.outcomes);
+
+      if (!outcomes || outcomes.length < 2) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "INVALID_OUTCOMES",
+              message: "Failed to parse outcomes configuration or insufficient outcomes",
+            },
+          },
+          { status: 400 }
+        );
+      }
+
+      // Start multi-outcome pipeline in background (non-blocking)
+      runMultiOutcomeForecastPipeline(
+        id,
+        forecast.statusQuo,
+        forecast.resolutionConditions,
+        forecast.webResearchModel,
+        forecast.reasoningModel,
+        outcomes,
+        { enableBlackSwan: forecast.enableBlackSwan }
+      ).catch(async (error) => {
+        const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
+        console.error(`Multi-outcome pipeline failed for forecast ${id}:`, errorMessage);
+        await markForecastFailed(id, errorMessage);
+      });
+    } else {
+      // Start binary pipeline in background (non-blocking)
+      // Note: In production, this should use a job queue (Bull/Redis, etc.)
+      runForecastPipeline(
+        id,
+        forecast.statusQuo,
+        forecast.resolutionConditions,
+        forecast.webResearchModel,
+        forecast.reasoningModel,
+        { enableBlackSwan: forecast.enableBlackSwan }
+      ).catch(async (error) => {
+        const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
+        console.error(`Pipeline failed for forecast ${id}:`, errorMessage);
+        await markForecastFailed(id, errorMessage);
+      });
+    }
 
     // Return immediately
     return NextResponse.json({
       success: true,
-      message: "Forecast processing started",
-      data: { id, status: "RUNNING" },
+      message: `${isMultiOutcome ? "Multi-outcome" : "Binary"} forecast processing started`,
+      data: { id, status: "RUNNING", questionType: forecast.questionType || "binary" },
     });
   } catch (error) {
     console.error("Error starting forecast:", error);

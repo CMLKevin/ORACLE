@@ -3,6 +3,44 @@
 import { useEffect, useCallback, useRef, useState } from "react";
 import { UseFormReturn, FieldValues } from "react-hook-form";
 
+/**
+ * Safe localStorage wrapper that handles SSR and disabled localStorage
+ */
+function safeLocalStorage() {
+  const isAvailable =
+    typeof window !== "undefined" &&
+    typeof window.localStorage !== "undefined";
+
+  return {
+    getItem: (key: string): string | null => {
+      if (!isAvailable) return null;
+      try {
+        return window.localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    setItem: (key: string, value: string): boolean => {
+      if (!isAvailable) return false;
+      try {
+        window.localStorage.setItem(key, value);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    removeItem: (key: string): boolean => {
+      if (!isAvailable) return false;
+      try {
+        window.localStorage.removeItem(key);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 interface UseFormPersistenceOptions<T extends FieldValues> {
   key: string;
   form: UseFormReturn<T>;
@@ -31,11 +69,12 @@ export function useFormPersistence<T extends FieldValues>({
   const isRestoringRef = useRef(false);
 
   const storageKey = `form-draft-${key}`;
+  const storage = safeLocalStorage();
 
   // Load saved data on mount
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(storageKey);
+      const saved = storage.getItem(storageKey);
       if (saved) {
         const { data, savedAt } = JSON.parse(saved);
 
@@ -90,19 +129,17 @@ export function useFormPersistence<T extends FieldValues>({
     });
 
     if (hasContent) {
-      try {
-        const saveData = {
-          data: filteredValues,
-          savedAt: new Date().toISOString(),
-        };
-        localStorage.setItem(storageKey, JSON.stringify(saveData));
+      const saveData = {
+        data: filteredValues,
+        savedAt: new Date().toISOString(),
+      };
+      const saved = storage.setItem(storageKey, JSON.stringify(saveData));
+      if (saved) {
         setHasSavedDraft(true);
         setLastSavedAt(new Date());
-      } catch (error) {
-        console.warn("Failed to save form draft:", error);
       }
     }
-  }, [form, storageKey, exclude]);
+  }, [form, storageKey, exclude, storage]);
 
   // Watch for form changes and save with debounce
   useEffect(() => {
@@ -115,8 +152,11 @@ export function useFormPersistence<T extends FieldValues>({
       }
 
       // Set new timeout for debounced save
+      // Check isRestoringRef again inside callback to prevent race condition
       timeoutRef.current = setTimeout(() => {
-        saveDraft();
+        if (!isRestoringRef.current) {
+          saveDraft();
+        }
       }, debounceMs);
     });
 
@@ -130,14 +170,10 @@ export function useFormPersistence<T extends FieldValues>({
 
   // Clear the draft from storage
   const clearDraft = useCallback(() => {
-    try {
-      localStorage.removeItem(storageKey);
-      setHasSavedDraft(false);
-      setLastSavedAt(null);
-    } catch (error) {
-      console.warn("Failed to clear form draft:", error);
-    }
-  }, [storageKey]);
+    storage.removeItem(storageKey);
+    setHasSavedDraft(false);
+    setLastSavedAt(null);
+  }, [storageKey, storage]);
 
   return {
     hasSavedDraft,

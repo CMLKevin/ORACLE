@@ -8,6 +8,17 @@ import {
   setCachedLLMResponse,
 } from "./oracle/cache";
 import { getConfig as getOracleConfig, getRetryConfig } from "./oracle/config";
+import {
+  logJsonExtractionError,
+  createLogContext,
+  type LLMParseContext,
+} from "./oracle/llm-error-logger";
+import {
+  attemptJsonFixes,
+  extractPartialData,
+  recoverProbability,
+  recoverAndNormalizeProbabilities,
+} from "./oracle/llm-recovery";
 
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
@@ -146,11 +157,11 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
       }
 
       const choice = body.choices?.[0];
-      if (!choice?.message) throw new Error("Invalid response format");
+      if (!choice?.message?.content) throw new Error("Invalid response format: missing message content");
 
       const result: ModelCallResult = {
-        content: choice.message.content,
-        reasoning: choice.message.reasoning,
+        content: choice.message.content ?? "",
+        reasoning: choice.message.reasoning ?? undefined,
         usage: {
           promptTokens: body.usage?.prompt_tokens || 0,
           completionTokens: body.usage?.completion_tokens || 0,
@@ -222,14 +233,28 @@ export async function callReasoningModel(
   return callModel({ model, messages, temperature, maxTokens, reasoning });
 }
 
-export function extractJson<T>(content: string): T | null {
+export interface ExtractJsonOptions {
+  context?: LLMParseContext;
+  silent?: boolean;
+}
+
+export function extractJson<T>(content: string, options?: ExtractJsonOptions): T | null {
+  const attemptedFixes: string[] = [];
+
   if (!content || typeof content !== "string") {
-    console.error("[extractJson] Invalid content:", typeof content);
+    if (!options?.silent) {
+      const ctx = options?.context || createLogContext(0, "extractJson", { expectedType: "unknown" });
+      logJsonExtractionError(ctx, content ?? "", ["invalid_input"]);
+    }
     return null;
   }
 
   // Helper to try parsing JSON with various fixes
-  const tryParse = (text: string): T | null => {
+  const tryParse = (text: string, fixDescription?: string): T | null => {
+    if (fixDescription) {
+      attemptedFixes.push(fixDescription);
+    }
+
     // First try direct parse
     try {
       return JSON.parse(text) as T;
@@ -240,6 +265,7 @@ export function extractJson<T>(content: string): T | null {
     // Try removing trailing commas
     try {
       const fixed = text.replace(/,\s*([}\]])/g, "$1");
+      attemptedFixes.push("trailing_comma_removal");
       return JSON.parse(fixed) as T;
     } catch {
       // Continue to next fix
@@ -258,16 +284,19 @@ export function extractJson<T>(content: string): T | null {
       // First close any open strings (find last quote)
       if ((fixed.match(/"/g) || []).length % 2 !== 0) {
         fixed += '"';
+        attemptedFixes.push("close_string");
       }
 
       // Add missing brackets
       for (let i = 0; i < openBrackets - closeBrackets; i++) {
         fixed += "]";
+        attemptedFixes.push("add_closing_bracket");
       }
 
       // Add missing braces
       for (let i = 0; i < openBraces - closeBraces; i++) {
         fixed += "}";
+        attemptedFixes.push("add_closing_brace");
       }
 
       // Remove trailing commas again after fixes
@@ -319,12 +348,65 @@ export function extractJson<T>(content: string): T | null {
   }
 
   // 4. Try the entire content as JSON
-  const result = tryParse(content);
+  const result = tryParse(content, "entire_content");
   if (result) return result;
 
-  console.error("[extractJson] Failed to parse content as JSON");
-  console.error("[extractJson] Content preview:", content.substring(0, 500));
+  // 5. Try advanced recovery strategies from llm-recovery module
+  const advancedFixes = attemptJsonFixes(content);
+  for (const fix of advancedFixes) {
+    try {
+      const recovered = JSON.parse(fix.fixed) as T;
+      attemptedFixes.push(`advanced_${fix.method}`);
+      return recovered;
+    } catch {
+      attemptedFixes.push(`advanced_${fix.method}_failed`);
+    }
+  }
+
+  // 6. Try to extract from markdown/text with embedded JSON
+  const embeddedMatch = content.match(/(?:Here(?:'s| is) (?:the )?(?:JSON|response|output)[:\s]*)([\s\S]*)/i);
+  if (embeddedMatch) {
+    const embeddedResult = tryParse(embeddedMatch[1].trim(), "embedded_json");
+    if (embeddedResult) return embeddedResult;
+  }
+
+  // Log comprehensive error with context
+  if (!options?.silent) {
+    const ctx = options?.context || createLogContext(0, "extractJson", { expectedType: "unknown" });
+    logJsonExtractionError(ctx, content, attemptedFixes);
+  }
+
   return null;
+}
+
+/**
+ * Extract JSON with fallback to partial data extraction
+ * Returns both parsed data (if successful) and any partial data extracted
+ */
+export function extractJsonWithPartial<T>(
+  content: string,
+  requiredFields: string[],
+  options?: ExtractJsonOptions
+): { data: T | null; partial: Record<string, unknown> } {
+  const data = extractJson<T>(content, { ...options, silent: true });
+
+  if (data) {
+    return { data, partial: {} };
+  }
+
+  // Extract partial data using regex-based extraction
+  const partial = extractPartialData(content, requiredFields);
+
+  // Log if we got partial data but not full JSON
+  if (Object.keys(partial).length > 0 && !options?.silent) {
+    const ctx = options?.context || createLogContext(0, "extractJsonWithPartial", { expectedType: "unknown" });
+    console.warn(
+      `[extractJsonWithPartial] Layer ${ctx.layer} - ${ctx.step}: ` +
+      `Extracted ${Object.keys(partial).length} of ${requiredFields.length} fields via regex fallback`
+    );
+  }
+
+  return { data: null, partial };
 }
 
 // ============================================================
@@ -488,3 +570,23 @@ export async function testConnection(): Promise<{ success: boolean; message: str
     return { success: false, message: error instanceof Error ? error.message : "Connection failed" };
   }
 }
+
+// ============================================================
+// Re-export Recovery Utilities
+// ============================================================
+
+export {
+  recoverProbability,
+  recoverAndNormalizeProbabilities,
+  extractPartialData,
+  attemptJsonFixes,
+} from "./oracle/llm-recovery";
+
+export {
+  createLogContext,
+  logJsonExtractionError,
+  logZodValidationError,
+  logParseError,
+  type LLMParseContext,
+  type LLMParseError,
+} from "./oracle/llm-error-logger";

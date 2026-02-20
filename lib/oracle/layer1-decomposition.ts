@@ -23,6 +23,16 @@ import {
   safeParseSearchResult,
   safeParseGapEvaluation,
   safeParseSynthesizedBaseRate,
+  // Multi-outcome types
+  OutcomeDefinition,
+  MultiOutcomeLayer1Output,
+  OutcomeBaseRate,
+  SharedFactor,
+  ProbabilityDistribution,
+  normalizeProbabilities,
+  // Logging utilities
+  createLogContext,
+  withLogging,
 } from "./types";
 import {
   QUESTION_PARSING_SYSTEM,
@@ -40,6 +50,13 @@ import {
   createBriefQuestion,
   formatSubQuestionsForPrompt,
   formatFindingsForPrompt,
+  // Multi-outcome prompts
+  MULTI_OUTCOME_DECOMPOSITION_SYSTEM,
+  multiOutcomeDecompositionUser,
+  MULTI_OUTCOME_BASE_RATE_RESEARCH_SYSTEM,
+  multiOutcomeBaseRateResearchUser,
+  MULTI_OUTCOME_SYNTHESIS_SYSTEM,
+  multiOutcomeSynthesisUser,
 } from "./prompts";
 
 // ============================================================
@@ -101,11 +118,13 @@ export async function parseQuestion(
     contentLength: result.content?.length,
   });
 
-  const parsed = extractJson<ParsedQuestion>(result.content);
+  const parseContext = createLogContext(1, "parseQuestion", {
+    model: ctx.reasoningModel,
+    expectedType: "ParsedQuestion",
+    forecastId: ctx.forecastId,
+  });
+  const parsed = extractJson<ParsedQuestion>(result.content, { context: parseContext });
   if (!parsed) {
-    debugError("parseQuestion", "Failed to extract JSON from response", {
-      rawContent: result.content?.substring(0, 500),
-    });
     throw new Layer1Error(
       "Failed to parse question parsing response",
       "question_parsing",
@@ -115,12 +134,12 @@ export async function parseQuestion(
 
   debugLog("parseQuestion", "Extracted JSON, validating schema", parsed);
 
-  const validation = safeParseParsedQuestion(parsed);
+  const validation = withLogging(
+    safeParseParsedQuestion(parsed),
+    { context: parseContext, rawContent: result.content },
+    parsed
+  );
   if (!validation.success) {
-    debugError("parseQuestion", "Schema validation failed", {
-      error: validation.error.message,
-      parsed,
-    });
     throw new Layer1Error(
       `Invalid question parsing output: ${validation.error.message}`,
       "question_parsing",
@@ -184,13 +203,16 @@ export async function decomposeQuestion(
     reasoning?: string;
   };
 
-  let parsed = extractJson<PartialFermiDecomposition>(result.content);
+  const fermiContext = createLogContext(1, "decomposeQuestion", {
+    model: ctx.reasoningModel,
+    expectedType: "FermiDecomposition",
+    forecastId: ctx.forecastId,
+  });
+  let parsed = extractJson<PartialFermiDecomposition>(result.content, { context: fermiContext, silent: true });
 
   // If extraction failed, try to salvage from raw content
   if (!parsed) {
-    debugError("decomposeQuestion", "Failed to extract JSON, attempting manual extraction", {
-      rawContent: result.content?.substring(0, 500),
-    });
+    debugLog("decomposeQuestion", "Primary extraction failed, attempting manual extraction");
 
     // Try to find subQuestions array in the response using a more flexible regex
     const subQuestionsMatch = result.content?.match(/"subQuestions"\s*:\s*\[([\s\S]*?)\](?=\s*[,}])/);
@@ -233,11 +255,13 @@ export async function decomposeQuestion(
     hasCombinationLogic: !!parsed.combinationLogic,
   });
 
-  const validation = safeParseFermiDecomposition(parsed);
+  const validation = withLogging(
+    safeParseFermiDecomposition(parsed),
+    { context: fermiContext, rawContent: result.content, logOnError: false },
+    parsed
+  );
   if (!validation.success) {
-    debugLog("decomposeQuestion", "Validation failed, attempting fallback extraction", {
-      error: validation.error.message,
-    });
+    debugLog("decomposeQuestion", "Validation failed, attempting fallback extraction");
 
     // Try to extract a minimal valid decomposition
     if (parsed.subQuestions && Array.isArray(parsed.subQuestions)) {
@@ -1028,6 +1052,548 @@ export async function executeLayer1(ctx: Layer1Context): Promise<Layer1Output> {
     throw new Layer1Error(
       `Unexpected error in Layer 1: ${error instanceof Error ? error.message : "Unknown"}`,
       "unknown",
+      false,
+      error instanceof Error ? error : undefined
+    );
+  }
+}
+
+// ============================================================
+// Multi-Outcome Layer 1: Context Type
+// ============================================================
+
+export interface MultiOutcomeLayer1Context {
+  statusQuo: string;
+  resolutionConditions: string;
+  outcomes: OutcomeDefinition[];
+  reasoningModel: string;
+  webResearchModel: string;
+  onProgress?: (stage: string, message: string) => void;
+}
+
+// ============================================================
+// Multi-Outcome Layer 1: Decomposition & Initial Analysis
+// ============================================================
+
+// Raw type from the prompt response (before mapping to our types)
+interface RawDecompositionResult {
+  parsedQuestion: {
+    target: string;
+    timeframe: string;
+    resolutionCriteria: string;
+  };
+  outcomeAnalysis: Array<{
+    outcomeId: string;
+    label: string;
+    keyFactors: string[];
+    historicalPrecedents: string[];
+    initialBaseRate: number;
+    baseRateReasoning: string;
+  }>;
+  sharedFactors: Array<{
+    factor: string;
+    affectedOutcomes: string[];
+    correlationType: string; // "positive" | "negative" | "complex" from prompt
+    description?: string;
+  }>;
+  competingOutcomes: Array<{
+    outcomes: string[];
+    relationship: string;
+    reasoning: string;
+  }>;
+  researchQueries: Array<{
+    query: string;
+    targetOutcomes: string[];
+    priority: string;
+  }>;
+  initialDistribution: Array<{ outcomeId: string; probability: number }>;
+}
+
+// Mapped type matching our SharedFactor schema
+interface DecompositionResult {
+  parsedQuestion: {
+    target: string;
+    timeframe: string;
+    resolutionCriteria: string;
+  };
+  outcomeAnalysis: Array<{
+    outcomeId: string;
+    label: string;
+    keyFactors: string[];
+    historicalPrecedents: string[];
+    initialBaseRate: number;
+    baseRateReasoning: string;
+  }>;
+  sharedFactors: SharedFactor[];
+  competingOutcomes: Array<{
+    outcomes: string[];
+    relationship: string;
+    reasoning: string;
+  }>;
+  researchQueries: Array<{
+    query: string;
+    targetOutcomes: string[];
+    priority: string;
+  }>;
+  initialDistribution: Array<{ outcomeId: string; probability: number }>;
+}
+
+// Map raw correlation type to our direction type
+function mapCorrelationToDirection(correlationType: string): "increases" | "decreases" | "mixed" {
+  switch (correlationType) {
+    case "positive":
+      return "increases";
+    case "negative":
+      return "decreases";
+    default:
+      return "mixed";
+  }
+}
+
+async function decomposeMultiOutcomeQuestion(
+  ctx: MultiOutcomeLayer1Context
+): Promise<DecompositionResult> {
+  const startTime = Date.now();
+  debugLog("decomposeMultiOutcome", "Starting multi-outcome decomposition", {
+    outcomeCount: ctx.outcomes.length,
+    outcomes: ctx.outcomes.map((o) => o.label),
+  });
+
+  ctx.onProgress?.("decomposition", "Analyzing multi-outcome question structure...");
+
+  const result = await callReasoningModel(
+    ctx.reasoningModel,
+    MULTI_OUTCOME_DECOMPOSITION_SYSTEM,
+    multiOutcomeDecompositionUser(
+      ctx.statusQuo,
+      ctx.resolutionConditions,
+      ctx.outcomes.map((o) => ({
+        id: o.id,
+        label: o.label,
+        description: o.description,
+        isOther: o.isOther,
+      }))
+    ),
+    { reasoning: true }
+  );
+
+  const rawParsed = extractJson<RawDecompositionResult>(result.content);
+  if (!rawParsed) {
+    debugError("decomposeMultiOutcome", "Failed to parse decomposition response");
+    throw new Layer1Error(
+      "Failed to parse multi-outcome decomposition response",
+      "multi_outcome_decomposition",
+      true
+    );
+  }
+
+  // Map raw shared factors to our SharedFactor type
+  const sharedFactors: SharedFactor[] = (rawParsed.sharedFactors || []).map((f) => ({
+    factor: f.factor,
+    affectedOutcomes: f.affectedOutcomes,
+    direction: mapCorrelationToDirection(f.correlationType),
+    magnitude: "medium" as const, // Default magnitude
+    reasoning: f.description,
+  }));
+
+  // Normalize the initial distribution to ensure it sums to 1
+  let initialDistribution = rawParsed.initialDistribution || [];
+  if (initialDistribution.length > 0) {
+    const normalized = normalizeProbabilities(initialDistribution);
+    initialDistribution = normalized.map((n) => ({
+      outcomeId: n.outcomeId,
+      probability: n.probability,
+    }));
+  }
+
+  const result2: DecompositionResult = {
+    parsedQuestion: rawParsed.parsedQuestion,
+    outcomeAnalysis: rawParsed.outcomeAnalysis || [],
+    sharedFactors,
+    competingOutcomes: rawParsed.competingOutcomes || [],
+    researchQueries: rawParsed.researchQueries || [],
+    initialDistribution,
+  };
+
+  debugLog("decomposeMultiOutcome", "Decomposition complete", {
+    durationMs: Date.now() - startTime,
+    sharedFactorCount: result2.sharedFactors?.length || 0,
+    researchQueryCount: result2.researchQueries?.length || 0,
+  });
+
+  return result2;
+}
+
+// ============================================================
+// Multi-Outcome Layer 1: Parallel Base Rate Research
+// ============================================================
+
+interface OutcomeResearchResult {
+  outcomeId: string;
+  label: string;
+  isOther: boolean;
+  findings: Finding[];
+  synthesizedBaseRate: {
+    estimate: number;
+    confidence: string;
+    reasoning: string;
+  };
+  comparativeAdvantages: string[];
+  comparativeDisadvantages: string[];
+  keyUncertainties: string[];
+}
+
+async function researchOutcomeBaseRate(
+  ctx: MultiOutcomeLayer1Context,
+  outcome: OutcomeDefinition,
+  allOutcomeLabels: string[]
+): Promise<OutcomeResearchResult> {
+  const startTime = Date.now();
+  debugLog("researchOutcome", `Starting research for outcome: ${outcome.label}`, {
+    outcomeId: outcome.id,
+    isOther: outcome.isOther,
+  });
+
+  try {
+    const result = await callWebResearchModel(
+      ctx.webResearchModel,
+      multiOutcomeBaseRateResearchUser(
+        outcome.label,
+        outcome.id,
+        ctx.statusQuo,
+        ctx.resolutionConditions,
+        allOutcomeLabels
+      )
+    );
+
+    const parsed = extractJson<{
+      outcomeId: string;
+      findings: Array<{
+        type: string;
+        description: string;
+        value: number | null;
+        source: string;
+        url?: string;
+        relevance: string;
+        caveats: string[];
+        dateContext?: string;
+      }>;
+      synthesizedBaseRate: {
+        estimate: number;
+        confidence: string;
+        reasoning: string;
+      };
+      comparativeAdvantages: string[];
+      comparativeDisadvantages: string[];
+      keyUncertainties: string[];
+    }>(result.content);
+
+    if (!parsed) {
+      debugLog("researchOutcome", `No JSON extracted for ${outcome.label}, using fallback`);
+      return {
+        outcomeId: outcome.id,
+        label: outcome.label,
+        isOther: outcome.isOther,
+        findings: [],
+        synthesizedBaseRate: {
+          estimate: outcome.isOther ? 0.1 : 1 / allOutcomeLabels.length,
+          confidence: "low",
+          reasoning: "Research failed, using uniform fallback",
+        },
+        comparativeAdvantages: [],
+        comparativeDisadvantages: [],
+        keyUncertainties: ["Research failed"],
+      };
+    }
+
+    // Normalize findings
+    const normalizedFindings: Finding[] = (parsed.findings || []).map((f) => ({
+      type: f.type as Finding["type"],
+      description: f.description || "",
+      value: typeof f.value === "number" ? Math.min(1, Math.max(0, f.value)) : null,
+      source: f.source || "Unknown",
+      url: f.url,
+      relevance: (f.relevance as Finding["relevance"]) || "medium",
+      caveats: Array.isArray(f.caveats) ? f.caveats : [],
+    }));
+
+    debugLog("researchOutcome", `Research complete for ${outcome.label}`, {
+      durationMs: Date.now() - startTime,
+      findingsCount: normalizedFindings.length,
+      baseRateEstimate: parsed.synthesizedBaseRate?.estimate,
+    });
+
+    return {
+      outcomeId: outcome.id,
+      label: outcome.label,
+      isOther: outcome.isOther,
+      findings: normalizedFindings,
+      synthesizedBaseRate: {
+        estimate: Math.min(1, Math.max(0, parsed.synthesizedBaseRate?.estimate || 0.1)),
+        confidence: parsed.synthesizedBaseRate?.confidence || "low",
+        reasoning: parsed.synthesizedBaseRate?.reasoning || "No reasoning provided",
+      },
+      comparativeAdvantages: parsed.comparativeAdvantages || [],
+      comparativeDisadvantages: parsed.comparativeDisadvantages || [],
+      keyUncertainties: parsed.keyUncertainties || [],
+    };
+  } catch (error) {
+    debugError("researchOutcome", `Research failed for ${outcome.label}`, error);
+    return {
+      outcomeId: outcome.id,
+      label: outcome.label,
+      isOther: outcome.isOther,
+      findings: [],
+      synthesizedBaseRate: {
+        estimate: outcome.isOther ? 0.1 : 1 / allOutcomeLabels.length,
+        confidence: "low",
+        reasoning: `Research failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      },
+      comparativeAdvantages: [],
+      comparativeDisadvantages: [],
+      keyUncertainties: ["Research failed due to error"],
+    };
+  }
+}
+
+async function researchAllOutcomes(
+  ctx: MultiOutcomeLayer1Context
+): Promise<OutcomeResearchResult[]> {
+  const startTime = Date.now();
+  const allLabels = ctx.outcomes.map((o) => o.label);
+
+  debugLog("researchAllOutcomes", "Starting parallel outcome research", {
+    outcomeCount: ctx.outcomes.length,
+  });
+
+  ctx.onProgress?.("research", `Researching ${ctx.outcomes.length} outcomes in parallel...`);
+
+  // Run research for all outcomes in parallel
+  const results = await Promise.all(
+    ctx.outcomes.map((outcome) => researchOutcomeBaseRate(ctx, outcome, allLabels))
+  );
+
+  debugLog("researchAllOutcomes", "All outcome research complete", {
+    durationMs: Date.now() - startTime,
+    totalFindings: results.reduce((sum, r) => sum + r.findings.length, 0),
+  });
+
+  return results;
+}
+
+// ============================================================
+// Multi-Outcome Layer 1: Distribution Synthesis
+// ============================================================
+
+interface SynthesisResult {
+  distribution: Array<{
+    outcomeId: string;
+    probability: number;
+    confidence: number;
+    reasoning: string;
+  }>;
+  entropyScore: number;
+  dominantOutcome: string;
+  synthesisReasoning: string;
+  keyAssumptions: string[];
+  sensitivityNotes: string[];
+}
+
+async function synthesizeDistribution(
+  ctx: MultiOutcomeLayer1Context,
+  outcomeResearch: OutcomeResearchResult[],
+  sharedFactors: SharedFactor[]
+): Promise<SynthesisResult> {
+  const startTime = Date.now();
+  debugLog("synthesizeDistribution", "Starting distribution synthesis", {
+    outcomeCount: outcomeResearch.length,
+    sharedFactorCount: sharedFactors.length,
+  });
+
+  ctx.onProgress?.("synthesis", "Synthesizing probability distribution...");
+
+  const result = await callReasoningModel(
+    ctx.reasoningModel,
+    MULTI_OUTCOME_SYNTHESIS_SYSTEM,
+    multiOutcomeSynthesisUser(
+      ctx.statusQuo,
+      outcomeResearch.map((r) => ({
+        outcomeId: r.outcomeId,
+        label: r.label,
+        isOther: r.isOther,
+        synthesizedBaseRate: r.synthesizedBaseRate.estimate,
+        confidence: r.synthesizedBaseRate.confidence,
+        findings: r.findings.map((f) => ({
+          description: f.description,
+          value: f.value,
+          relevance: f.relevance,
+        })),
+      })),
+      sharedFactors.map((f) => ({
+        factor: f.factor,
+        affectedOutcomes: f.affectedOutcomes,
+        correlationType: f.direction, // Map direction to correlationType for prompt
+      }))
+    ),
+    { reasoning: true }
+  );
+
+  const parsed = extractJson<SynthesisResult>(result.content);
+  if (!parsed) {
+    debugLog("synthesizeDistribution", "Synthesis parsing failed, using normalized base rates");
+    // Fall back to normalizing raw base rates
+    const rawProbs = outcomeResearch.map((r) => ({
+      outcomeId: r.outcomeId,
+      probability: r.synthesizedBaseRate.estimate,
+    }));
+    const normalized = normalizeProbabilities(rawProbs);
+    return {
+      distribution: normalized.map((n, i) => ({
+        outcomeId: n.outcomeId,
+        probability: n.probability,
+        confidence: outcomeResearch[i].synthesizedBaseRate.confidence === "high" ? 0.8 : outcomeResearch[i].synthesizedBaseRate.confidence === "medium" ? 0.5 : 0.3,
+        reasoning: outcomeResearch[i].synthesizedBaseRate.reasoning,
+      })),
+      entropyScore: 0.5,
+      dominantOutcome: "none",
+      synthesisReasoning: "Fallback: normalized individual base rate estimates",
+      keyAssumptions: ["Synthesis failed; using simple normalization"],
+      sensitivityNotes: [],
+    };
+  }
+
+  // Ensure probabilities sum to 1
+  if (parsed.distribution) {
+    const normalized = normalizeProbabilities(parsed.distribution);
+    parsed.distribution = normalized.map((n) => ({
+      outcomeId: n.outcomeId,
+      probability: n.probability,
+      confidence: parsed.distribution.find((d) => d.outcomeId === n.outcomeId)?.confidence || 0.5,
+      reasoning: parsed.distribution.find((d) => d.outcomeId === n.outcomeId)?.reasoning || "",
+    }));
+  }
+
+  debugLog("synthesizeDistribution", "Synthesis complete", {
+    durationMs: Date.now() - startTime,
+    entropyScore: parsed.entropyScore,
+    dominantOutcome: parsed.dominantOutcome,
+  });
+
+  return parsed;
+}
+
+// ============================================================
+// Multi-Outcome Layer 1: Main Execution
+// ============================================================
+
+export async function executeMultiOutcomeLayer1(
+  ctx: MultiOutcomeLayer1Context
+): Promise<MultiOutcomeLayer1Output> {
+  const startTime = Date.now();
+
+  debugLog("executeMultiOutcomeLayer1", "=== MULTI-OUTCOME LAYER 1 STARTED ===", {
+    reasoningModel: ctx.reasoningModel,
+    webResearchModel: ctx.webResearchModel,
+    outcomeCount: ctx.outcomes.length,
+    outcomes: ctx.outcomes.map((o) => ({ id: o.id, label: o.label, isOther: o.isOther })),
+  });
+
+  try {
+    // Step 1: Decompose the multi-outcome question
+    ctx.onProgress?.("layer1_start", "Starting Layer 1: Multi-Outcome Decomposition");
+    const decomposition = await decomposeMultiOutcomeQuestion(ctx);
+
+    // Step 2: Research base rates for each outcome in parallel
+    const outcomeResearch = await researchAllOutcomes(ctx);
+
+    // Step 3: Synthesize into final distribution
+    const synthesis = await synthesizeDistribution(
+      ctx,
+      outcomeResearch,
+      decomposition.sharedFactors
+    );
+
+    // Build output matching MultiOutcomeLayer1OutputSchema
+    const outcomeAnalysis: OutcomeBaseRate[] = outcomeResearch.map((r) => {
+      const synthProb = synthesis.distribution.find((d) => d.outcomeId === r.outcomeId);
+      return {
+        outcomeId: r.outcomeId,
+        baseRate: synthProb?.probability || r.synthesizedBaseRate.estimate,
+        referenceClasses: r.findings.slice(0, 5).map((f) => ({
+          description: f.description,
+          relevanceScore: f.relevance === "high" ? 0.9 : f.relevance === "medium" ? 0.6 : 0.3,
+          historicalRate: f.value ?? 0.5,
+          source: f.source,
+          url: f.url,
+        })),
+        reasoning: r.synthesizedBaseRate.reasoning,
+        researchQueries: r.keyUncertainties,
+      };
+    });
+
+    const initialDistribution: ProbabilityDistribution = {
+      outcomes: synthesis.distribution.map((d) => ({
+        outcomeId: d.outcomeId,
+        probability: d.probability,
+        confidence: d.confidence,
+        reasoning: d.reasoning,
+      })),
+      entropyScore: synthesis.entropyScore,
+    };
+
+    // Create sub-questions from outcome analysis
+    const subQuestions = ctx.outcomes.map((o) => ({
+      question: `What factors influence the probability of ${o.label}?`,
+      relevantOutcomes: [o.id],
+      importance: "important" as const,
+    }));
+
+    const output: MultiOutcomeLayer1Output = {
+      parsedQuestion: {
+        originalQuestion: ctx.statusQuo,
+        clarifiedQuestion: decomposition.parsedQuestion.target,
+        timeHorizon: decomposition.parsedQuestion.timeframe,
+        resolutionCriteria: [decomposition.parsedQuestion.resolutionCriteria],
+      },
+      outcomeAnalysis,
+      sharedFactors: decomposition.sharedFactors,
+      initialDistribution,
+      subQuestions,
+      researchMetadata: {
+        totalSearches: ctx.outcomes.length,
+        searchRounds: 1,
+        tokensUsed: 0, // Would need to aggregate from API calls
+        durationMs: Date.now() - startTime,
+      },
+    };
+
+    debugLog("executeMultiOutcomeLayer1", "=== MULTI-OUTCOME LAYER 1 COMPLETE ===", {
+      durationMs: Date.now() - startTime,
+      outcomeCount: output.outcomeAnalysis.length,
+      distribution: output.initialDistribution.outcomes.map((o) => ({
+        id: o.outcomeId,
+        prob: (o.probability * 100).toFixed(1) + "%",
+      })),
+      entropyScore: output.initialDistribution.entropyScore,
+    });
+
+    ctx.onProgress?.("layer1_complete", "Layer 1 complete: Initial distribution synthesized");
+
+    return output;
+  } catch (error) {
+    const durationMs = Date.now() - startTime;
+    debugError("executeMultiOutcomeLayer1", "Multi-outcome Layer 1 failed", {
+      error: error instanceof Error ? error.message : error,
+      durationMs,
+    });
+
+    if (error instanceof Layer1Error) {
+      throw error;
+    }
+
+    throw new Layer1Error(
+      `Multi-outcome Layer 1 failed: ${error instanceof Error ? error.message : "Unknown"}`,
+      "multi_outcome_layer1",
       false,
       error instanceof Error ? error : undefined
     );

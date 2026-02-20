@@ -21,6 +21,12 @@ model Forecast {
   reasoningModel       String
   enableBlackSwan      Boolean   @default(true)
 
+  // Multi-outcome configuration
+  questionType         String    @default("binary") // "binary" | "multi_outcome"
+  outcomes             String?   // JSON array of OutcomeDefinition[]
+  outcomeCount         Int       @default(2)        // 2-8 outcomes
+  includesOther        Boolean   @default(false)    // Whether "Other" outcome is included
+
   // Status (PENDING, RUNNING, COMPLETED, FAILED)
   status               String    @default("PENDING")
   currentLayer         Int       @default(0)

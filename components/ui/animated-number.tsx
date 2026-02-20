@@ -60,7 +60,12 @@ export function AnimatedPercentage({
   decimals = 1,
   isDecimal = false,
 }: AnimatedPercentageProps) {
-  const displayValue = isDecimal ? value * 100 : value;
+  // Handle null/undefined/NaN values safely
+  const safeValue = typeof value === "number" && !isNaN(value) ? value : 0;
+
+  // Convert to percentage and clamp to valid range
+  const rawDisplayValue = isDecimal ? safeValue * 100 : safeValue;
+  const displayValue = Math.max(0, Math.min(100, rawDisplayValue));
 
   return (
     <AnimatedNumber

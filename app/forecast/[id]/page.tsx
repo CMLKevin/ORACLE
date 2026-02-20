@@ -58,7 +58,12 @@ import { BlackSwanProgress } from "@/components/forecast/black-swan-progress";
 import { BlackSwanResultsView } from "@/components/forecast/black-swan-results-view";
 import { CalibrationProgress } from "@/components/forecast/calibration-progress";
 import { CalibrationResultsView } from "@/components/forecast/calibration-results-view";
-import { Swords, Calculator } from "lucide-react";
+import { MultiOutcomeCalibrationView } from "@/components/forecast/multi-outcome-calibration-view";
+import { MultiOutcomeDistributionView } from "@/components/forecast/multi-outcome-distribution-view";
+import { PairwiseDebateView } from "@/components/forecast/pairwise-debate-view";
+import { OutcomeTransferView } from "@/components/forecast/outcome-transfer-view";
+import { Swords, Calculator, Target } from "lucide-react";
+import type { OutcomeDefinition, MultiOutcomeLayer3Output, MultiOutcomeLayer4Output, MultiOutcomeLayer5Output } from "@/lib/oracle/types";
 
 interface ForecastResponse {
   success: boolean;
@@ -109,6 +114,83 @@ function getLayerNames(enableBlackSwan: boolean) {
 
 function getTotalLayers(enableBlackSwan: boolean) {
   return enableBlackSwan ? 5 : 4;
+}
+
+// ============================================================
+// Type Guards and Safe Parsing Helpers
+// ============================================================
+
+/**
+ * Type guard to check if an object is a valid OutcomeDefinition
+ */
+function isValidOutcome(obj: unknown): obj is OutcomeDefinition {
+  if (!obj || typeof obj !== "object") return false;
+  const outcome = obj as Record<string, unknown>;
+  return (
+    typeof outcome.id === "string" &&
+    typeof outcome.label === "string" &&
+    typeof outcome.order === "number"
+  );
+}
+
+/**
+ * Safely parse outcomes from various input formats
+ */
+function safeParseOutcomes(outcomes: unknown): OutcomeDefinition[] {
+  try {
+    // If already an array, validate it
+    if (Array.isArray(outcomes)) {
+      return outcomes.filter(isValidOutcome);
+    }
+
+    // If string, try to parse as JSON
+    if (typeof outcomes === "string" && outcomes.trim()) {
+      const parsed = JSON.parse(outcomes);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(isValidOutcome);
+      }
+    }
+
+    return [];
+  } catch (error) {
+    console.warn("Failed to parse outcomes:", error);
+    return [];
+  }
+}
+
+/**
+ * Check if forecast is multi-outcome type
+ */
+function isMultiOutcomeForecast(forecast: Forecast): boolean {
+  // Check the direct questionType field first (cast through unknown for safety)
+  const forecastRecord = forecast as unknown as Record<string, unknown>;
+  if (forecastRecord.questionType === "multi_outcome") {
+    return true;
+  }
+
+  // Fallback: check finalDistribution
+  if (
+    forecast.finalDistribution &&
+    typeof forecast.finalDistribution === "object"
+  ) {
+    const distRecord = forecast.finalDistribution as unknown as Record<string, unknown>;
+    if (distRecord.questionType === "multi_outcome") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isMultiOutcomeCalibrationOutput(data: unknown): data is MultiOutcomeLayer5Output {
+  if (!data || typeof data !== "object") return false;
+  const record = data as Record<string, unknown>;
+  return (
+    "dirichletParams" in record &&
+    "outcomeIntervals" in record &&
+    "calibrationMetrics" in record &&
+    "finalDistribution" in record
+  );
 }
 
 function getDisplayLayer(currentLayer: number, enableBlackSwan: boolean) {
@@ -292,15 +374,76 @@ export default function ForecastPage() {
     "finalDistribution" in forecast.calibration
   );
 
+  // Check if this is a multi-outcome forecast (using type guard)
+  const isMultiOutcome = isMultiOutcomeForecast(forecast);
+
+  // Parse outcomes for multi-outcome forecasts (using safe parser)
+  const outcomes: OutcomeDefinition[] = isMultiOutcome
+    ? safeParseOutcomes((forecast as unknown as Record<string, unknown>).outcomes)
+    : [];
+
+  const fallbackOutcomes: OutcomeDefinition[] =
+    isMultiOutcome &&
+    outcomes.length === 0 &&
+    forecast.finalDistribution &&
+    typeof forecast.finalDistribution === "object" &&
+    Array.isArray((forecast.finalDistribution as Record<string, unknown>).distribution)
+      ? ((forecast.finalDistribution as { distribution: Array<{ outcomeId?: string }> }).distribution
+          .filter((d) => typeof d.outcomeId === "string")
+          .map((d, index) => ({
+            id: d.outcomeId as string,
+            label: d.outcomeId as string,
+            isOther: (d.outcomeId as string).toLowerCase() === "other",
+            order: index,
+          })))
+      : [];
+
+  const displayOutcomes = outcomes.length > 0 ? outcomes : fallbackOutcomes;
+
+  // Check for multi-outcome specific layer data
+  const hasMultiOutcomeDebate = isMultiOutcome && Boolean(
+    forecast.debateTranscript &&
+    typeof forecast.debateTranscript === "object" &&
+    "pairwiseComparisons" in forecast.debateTranscript
+  );
+
+  const hasMultiOutcomeBlackSwans = isMultiOutcome && Boolean(
+    forecast.blackSwans &&
+    typeof forecast.blackSwans === "object" &&
+    "outcomeCorrelations" in forecast.blackSwans
+  );
+
+  const hasMultiOutcomeCalibration = isMultiOutcome && isMultiOutcomeCalibrationOutput(forecast.calibration);
+
   // Get sub-questions for swarm view
   const subQuestions = hasDecomposition
     ? (forecast.decomposition as { subQuestions: { id: string; question: string }[] }).subQuestions
     : [];
 
-  // Get base rate from decomposition
+  // Get base rate from decomposition (safely handle undefined)
   const baseRate = hasDecomposition
-    ? (forecast.decomposition as { synthesizedBaseRate: { estimate: number } }).synthesizedBaseRate.estimate
+    ? ((forecast.decomposition as { synthesizedBaseRate?: { estimate?: number } })?.synthesizedBaseRate?.estimate ?? 0)
     : 0;
+
+  const defaultTab = hasCalibration
+    ? "calibration"
+    : isMultiOutcome
+      ? hasMultiOutcomeBlackSwans
+        ? "outcome-transfers"
+        : hasMultiOutcomeDebate
+          ? "pairwise-debate"
+          : hasDecomposition
+            ? "decomposition"
+            : "input"
+      : hasBlackSwans
+        ? "blackswan"
+        : hasDebateTranscript
+          ? "debate"
+          : hasSwarmEstimates
+            ? "swarm"
+            : hasDecomposition
+              ? "decomposition"
+              : "input";
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
@@ -406,7 +549,7 @@ export default function ForecastPage() {
       )}
 
       {/* Interim Results - Show during running if we have partial data */}
-      {forecast.status === "RUNNING" && (hasDecomposition || hasSwarmEstimates || hasDebateTranscript || hasBlackSwans) && (
+      {!isMultiOutcome && forecast.status === "RUNNING" && (hasDecomposition || hasSwarmEstimates || hasDebateTranscript || hasBlackSwans) && (
         <InterimResults
           className="mb-6"
           currentLayer={forecast.currentLayer}
@@ -523,98 +666,125 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
         <div className="md:col-span-2 space-y-6">
           {/* Results for Completed Forecasts */}
           {forecast.status === "COMPLETED" && forecast.finalDistribution && (
-            <Card className="border-2 border-primary/20">
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <TrendingUp className="h-4 w-4" />
-                  Forecast Result
-                </CardTitle>
-                <CardDescription>
-                  {hasCalibration
-                    ? "Fully calibrated with distribution synthesis"
-                    : hasBlackSwans
-                      ? "Adjusted for black swan scenarios and tail risks"
-                      : hasDebateTranscript
-                        ? "Refined through adversarial debate"
-                        : hasSwarmEstimates
-                          ? "Aggregated from 5-agent estimation swarm"
-                          : "Based on Layer 1 base rate synthesis"}
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="text-center py-6">
-                  <div className="text-6xl font-bold mb-2">
-                    <AnimatedPercentage
-                      value={(forecast.finalDistribution.finalDistribution?.pointEstimate || 0) * 100}
-                      decimals={1}
-                      isDecimal={false}
-                    />
-                  </div>
-                  <p className="text-muted-foreground mb-4">
-                    Point Estimate {hasCalibration ? "(Calibrated)" : hasDebateTranscript ? "(Debate Refined)" : hasSwarmEstimates ? "(Swarm Median)" : "(Base Rate)"}
-                  </p>
-                  {forecast.finalDistribution.finalDistribution?.ci90 && (
-                    <div className="flex justify-center gap-8 text-sm">
-                      <div>
-                        <p className="text-muted-foreground">50% CI</p>
-                        <p className="font-medium">
-                          {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[0] || 0)} -{" "}
-                          {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[1] || 0)}
-                        </p>
+            <>
+              {/* Multi-Outcome Distribution View */}
+              {isMultiOutcome && displayOutcomes.length > 0 ? (
+                <MultiOutcomeDistributionView
+                  distribution={{
+                    outcomes: ((forecast.finalDistribution as any).distribution || []).map((d: any) => ({
+                      outcomeId: d.outcomeId,
+                      probability: d.probability,
+                      confidence: d.confidence || 0.8,
+                    })),
+                    entropyScore: (forecast.finalDistribution as any).entropyScore,
+                  }}
+                  outcomes={displayOutcomes}
+                  confidenceIntervals={(forecast.finalDistribution as any).confidenceIntervals}
+                  title="Final Probability Distribution"
+                  subtitle={hasCalibration
+                    ? "Fully calibrated with Dirichlet distribution synthesis"
+                    : hasMultiOutcomeBlackSwans
+                      ? "Adjusted for probability transfers and tail risks"
+                      : hasMultiOutcomeDebate
+                        ? "Refined through pairwise Bradley-Terry synthesis"
+                        : "Based on multi-agent swarm estimation"}
+                />
+              ) : (
+                /* Binary Forecast Result */
+                <Card className="border-2 border-primary/20">
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <TrendingUp className="h-4 w-4" />
+                      Forecast Result
+                    </CardTitle>
+                    <CardDescription>
+                      {hasCalibration
+                        ? "Fully calibrated with distribution synthesis"
+                        : hasBlackSwans
+                          ? "Adjusted for black swan scenarios and tail risks"
+                          : hasDebateTranscript
+                            ? "Refined through adversarial debate"
+                            : hasSwarmEstimates
+                              ? "Aggregated from 5-agent estimation swarm"
+                              : "Based on Layer 1 base rate synthesis"}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="text-center py-6">
+                      <div className="text-6xl font-bold mb-2">
+                        <AnimatedPercentage
+                          value={(forecast.finalDistribution.finalDistribution?.pointEstimate || 0) * 100}
+                          decimals={1}
+                          isDecimal={false}
+                        />
                       </div>
-                      <div>
-                        <p className="text-muted-foreground">90% CI</p>
-                        <p className="font-medium">
-                          {formatProbability(forecast.finalDistribution.finalDistribution.ci90[0])} -{" "}
-                          {formatProbability(forecast.finalDistribution.finalDistribution.ci90[1])}
-                        </p>
-                      </div>
+                      <p className="text-muted-foreground mb-4">
+                        Point Estimate {hasCalibration ? "(Calibrated)" : hasDebateTranscript ? "(Debate Refined)" : hasSwarmEstimates ? "(Swarm Median)" : "(Base Rate)"}
+                      </p>
+                      {forecast.finalDistribution.finalDistribution?.ci90?.length === 2 && (
+                        <div className="flex justify-center gap-8 text-sm">
+                          <div>
+                            <p className="text-muted-foreground">50% CI</p>
+                            <p className="font-medium">
+                              {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[0] ?? 0)} -{" "}
+                              {formatProbability(forecast.finalDistribution.finalDistribution.ci50?.[1] ?? 0)}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-muted-foreground">90% CI</p>
+                            <p className="font-medium">
+                              {formatProbability(forecast.finalDistribution.finalDistribution.ci90?.[0] ?? 0)} -{" "}
+                              {formatProbability(forecast.finalDistribution.finalDistribution.ci90?.[1] ?? 0)}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                      {/* Show swarm-specific stats if available */}
+                      {hasSwarmEstimates && (forecast.finalDistribution.finalDistribution?.debateConvergenceScore ?? forecast.finalDistribution.finalDistribution?.convergenceScore) !== undefined && (
+                        <div className="mt-4 pt-4 border-t flex justify-center gap-8 text-sm">
+                          <div>
+                            <p className="text-muted-foreground">Swarm Mean</p>
+                            <p className="font-medium">
+                              {formatProbability(forecast.finalDistribution.finalDistribution?.swarmMean || 0)}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-muted-foreground">Convergence</p>
+                            <p className="font-medium">
+                              {(((forecast.finalDistribution.finalDistribution?.debateConvergenceScore ?? forecast.finalDistribution.finalDistribution?.convergenceScore) || 0) * 100).toFixed(0)}%
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-muted-foreground">Agents</p>
+                            <p className="font-medium">
+                              {forecast.finalDistribution.finalDistribution?.successfulAgents || 0}/5
+                            </p>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
-                  {/* Show swarm-specific stats if available */}
-                  {hasSwarmEstimates && forecast.finalDistribution.finalDistribution?.convergenceScore !== undefined && (
-                    <div className="mt-4 pt-4 border-t flex justify-center gap-8 text-sm">
-                      <div>
-                        <p className="text-muted-foreground">Swarm Mean</p>
-                        <p className="font-medium">
-                          {formatProbability(forecast.finalDistribution.finalDistribution.swarmMean || 0)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-muted-foreground">Convergence</p>
-                        <p className="font-medium">
-                          {((forecast.finalDistribution.finalDistribution.convergenceScore || 0) * 100).toFixed(0)}%
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-muted-foreground">Agents</p>
-                        <p className="font-medium">
-                          {forecast.finalDistribution.finalDistribution.successfulAgents || 0}/5
-                        </p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <Alert className="mt-4">
-                  <Zap className="h-4 w-4" />
-                  <AlertDescription>
-                    {hasCalibration
-                      ? "This estimate is fully calibrated through all 5 layers: Decomposition, Estimation Swarm, Adversarial Debate, Black Swan Detection, and Calibration & Distribution Synthesis."
-                      : hasBlackSwans
-                        ? "This estimate is based on Layers 1-4: Decomposition, Estimation Swarm, Adversarial Debate, and Black Swan Detection. CI90 has been adjusted for tail risks."
-                        : hasDebateTranscript
-                          ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm) + Layer 3 (Adversarial Debate). Layers 4-5 will be available in future phases."
-                          : hasSwarmEstimates
-                            ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm). Layers 3-5 will be available in future phases."
-                            : "This is the base rate from Layer 1 (Decomposition). Full calibration through Layers 2-5 will be available in future phases."}
-                  </AlertDescription>
-                </Alert>
-              </CardContent>
-            </Card>
+                    <Alert className="mt-4">
+                      <Zap className="h-4 w-4" />
+                      <AlertDescription>
+                        {hasCalibration
+                          ? "This estimate is fully calibrated through all 5 layers: Decomposition, Estimation Swarm, Adversarial Debate, Black Swan Detection, and Calibration & Distribution Synthesis."
+                          : hasBlackSwans
+                            ? "This estimate is based on Layers 1-4: Decomposition, Estimation Swarm, Adversarial Debate, and Black Swan Detection. CI90 has been adjusted for tail risks."
+                            : hasDebateTranscript
+                              ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm) + Layer 3 (Adversarial Debate). Layers 4-5 will be available in future phases."
+                              : hasSwarmEstimates
+                                ? "This estimate is based on Layer 1 (Decomposition) + Layer 2 (Estimation Swarm). Layers 3-5 will be available in future phases."
+                                : "This is the base rate from Layer 1 (Decomposition). Full calibration through Layers 2-5 will be available in future phases."}
+                      </AlertDescription>
+                    </Alert>
+                  </CardContent>
+                </Card>
+              )}
+            </>
           )}
 
           {/* Tabs for different views */}
-          <Tabs defaultValue={hasCalibration ? "calibration" : hasBlackSwans ? "blackswan" : hasDebateTranscript ? "debate" : hasSwarmEstimates ? "swarm" : hasDecomposition ? "decomposition" : "input"}>
+          <Tabs defaultValue={defaultTab}>
             <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 pb-2">
             <TabsList className="inline-flex w-max sm:w-auto">
               <TabsTrigger value="input">Input</TabsTrigger>
@@ -635,7 +805,7 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
                   </Badge>
                 </TabsTrigger>
               )}
-              {hasDebateTranscript && (
+              {hasDebateTranscript && !isMultiOutcome && (
                 <TabsTrigger value="debate">
                   <Swords className="h-3 w-3 mr-1" />
                   Adversarial Debate
@@ -644,10 +814,28 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
                   </Badge>
                 </TabsTrigger>
               )}
-              {hasBlackSwans && (
+              {hasMultiOutcomeDebate && isMultiOutcome && (
+                <TabsTrigger value="pairwise-debate">
+                  <Target className="h-3 w-3 mr-1" />
+                  Pairwise Debate
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 3
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasBlackSwans && !isMultiOutcome && (
                 <TabsTrigger value="blackswan">
                   <Zap className="h-3 w-3 mr-1" />
                   Black Swan Detection
+                  <Badge variant="secondary" className="ml-2 text-xs">
+                    Layer 4
+                  </Badge>
+                </TabsTrigger>
+              )}
+              {hasMultiOutcomeBlackSwans && isMultiOutcome && (
+                <TabsTrigger value="outcome-transfers">
+                  <Zap className="h-3 w-3 mr-1" />
+                  Probability Transfers
                   <Badge variant="secondary" className="ml-2 text-xs">
                     Layer 4
                   </Badge>
@@ -707,7 +895,7 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
               </TabsContent>
             )}
 
-            {hasDebateTranscript && hasSwarmEstimates && (
+            {hasDebateTranscript && hasSwarmEstimates && !isMultiOutcome && (
               <TabsContent value="debate" className="mt-4">
                 <DebateResultsView
                   output={forecast.debateTranscript as any}
@@ -716,7 +904,16 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
               </TabsContent>
             )}
 
-            {hasBlackSwans && hasDebateTranscript && (
+            {hasMultiOutcomeDebate && isMultiOutcome && displayOutcomes.length > 0 && (
+              <TabsContent value="pairwise-debate" className="mt-4">
+                <PairwiseDebateView
+                  debateOutput={forecast.debateTranscript as MultiOutcomeLayer3Output}
+                  outcomes={displayOutcomes}
+                />
+              </TabsContent>
+            )}
+
+            {hasBlackSwans && hasDebateTranscript && !isMultiOutcome && (
               <TabsContent value="blackswan" className="mt-4">
                 <BlackSwanResultsView
                   output={forecast.blackSwans as any}
@@ -732,16 +929,32 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
               </TabsContent>
             )}
 
+            {hasMultiOutcomeBlackSwans && isMultiOutcome && displayOutcomes.length > 0 && (
+              <TabsContent value="outcome-transfers" className="mt-4">
+                <OutcomeTransferView
+                  blackSwanOutput={forecast.blackSwans as MultiOutcomeLayer4Output}
+                  outcomes={displayOutcomes}
+                />
+              </TabsContent>
+            )}
+
             {hasCalibration && (
               <TabsContent value="calibration" className="mt-4">
-                <CalibrationResultsView
-                  output={forecast.calibration as any}
-                  question={
-                    hasDecomposition
-                      ? (forecast.decomposition as any).parsedQuestion?.target || forecast.statusQuo
-                      : forecast.statusQuo
-                  }
-                />
+                {hasMultiOutcomeCalibration && displayOutcomes.length > 0 ? (
+                  <MultiOutcomeCalibrationView
+                    output={forecast.calibration as MultiOutcomeLayer5Output}
+                    outcomes={displayOutcomes}
+                  />
+                ) : (
+                  <CalibrationResultsView
+                    output={forecast.calibration as any}
+                    question={
+                      hasDecomposition
+                        ? (forecast.decomposition as any).parsedQuestion?.target || forecast.statusQuo
+                        : forecast.statusQuo
+                    }
+                  />
+                )}
               </TabsContent>
             )}
           </Tabs>

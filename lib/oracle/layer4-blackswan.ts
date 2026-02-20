@@ -24,6 +24,16 @@ import {
   Layer4Metadata,
   BlackSwanCategory,
   ResearchCategory,
+  // Multi-outcome types
+  MultiOutcomeLayer1Output,
+  MultiOutcomeLayer3Output,
+  MultiOutcomeLayer4Output,
+  MultiOutcomeBlackSwanScenario,
+  OutcomeCorrelation,
+  ProbabilityDistribution,
+  OutcomeDefinition,
+  ProbabilityTransfer,
+  normalizeProbabilities,
 } from "./types";
 import {
   SCENARIO_GENERATION_SYSTEM,
@@ -38,6 +48,13 @@ import {
   CASCADE_ANALYSIS_SYSTEM,
   cascadeAnalysisUser,
   calculateConsensus,
+  // Multi-outcome prompts
+  MULTI_OUTCOME_BLACKSWAN_SCENARIO_SYSTEM,
+  multiOutcomeBlackSwanScenarioUser,
+  MULTI_OUTCOME_CORRELATION_SYSTEM,
+  multiOutcomeCorrelationUser,
+  MULTI_OUTCOME_TAIL_ADJUSTMENT_SYSTEM,
+  multiOutcomeTailAdjustmentUser,
 } from "./prompts";
 
 // ============================================================
@@ -1334,6 +1351,497 @@ export async function executeLayer4(
   });
 
   ctx.onProgress?.("layer4_complete", `Black swan detection complete in ${(totalDuration / 1000).toFixed(1)}s`);
+
+  return output;
+}
+
+// ============================================================
+// MULTI-OUTCOME LAYER 4: BLACK SWAN WITH PROBABILITY TRANSFERS
+// ============================================================
+
+export interface MultiOutcomeLayer4Context {
+  forecastId: string;
+  webResearchModel: string;
+  reasoningModel: string;
+  outcomes: OutcomeDefinition[];
+  onProgress?: (stage: string, message: string) => void;
+}
+
+// Generate black swan scenarios with probability transfers
+async function runMultiOutcomeScenarioGeneration(
+  ctx: MultiOutcomeLayer4Context,
+  questionContext: string,
+  outcomes: Array<{ id: string; label: string; currentProb: number }>,
+  timeframe: string
+): Promise<{ scenarios: MultiOutcomeBlackSwanScenario[]; tokens: number }> {
+  const startTime = Date.now();
+
+  debugLog("runMultiOutcomeScenarioGeneration", "Starting multi-outcome scenario generation", {
+    outcomeCount: outcomes.length,
+  });
+
+  ctx.onProgress?.("multi_scenario_gen", "Generating black swan scenarios with probability transfers...");
+
+  try {
+    const result = await callReasoningModel(
+      ctx.reasoningModel,
+      MULTI_OUTCOME_BLACKSWAN_SCENARIO_SYSTEM,
+      multiOutcomeBlackSwanScenarioUser(questionContext, outcomes, timeframe),
+      {
+        temperature: CONFIG.scenarioTemperature,
+        maxTokens: CONFIG.maxReasoningTokens,
+        reasoning: true,
+      }
+    );
+
+    interface RawScenario {
+      id?: string;
+      name?: string;
+      description?: string;
+      category?: string;
+      probability?: number;
+      probabilityTransfers?: Array<{
+        fromOutcome?: string;
+        toOutcome?: string;
+        transferAmount?: number;
+        triggerCondition?: string;
+        likelihood?: number;
+      }>;
+      warningIndicators?: string[];
+      whyOftenMissed?: string;
+    }
+
+    const parsed = extractJson<{ scenarios: RawScenario[] }>(result.content);
+
+    if (!parsed?.scenarios || parsed.scenarios.length < 3) {
+      debugError("runMultiOutcomeScenarioGeneration", "Insufficient scenarios, using fallback");
+      return {
+        scenarios: createMultiOutcomeFallbackScenarios(outcomes),
+        tokens: result.usage.totalTokens,
+      };
+    }
+
+    const knownOutcomeIds = new Set(outcomes.map((o) => o.id));
+    const defaultFrom = outcomes[0]?.id || "outcome_a";
+    const defaultTo =
+      outcomes.find((o) => o.id !== defaultFrom)?.id ||
+      outcomes[1]?.id ||
+      defaultFrom;
+
+    // Validate and build scenarios
+    const validatedScenarios: MultiOutcomeBlackSwanScenario[] = parsed.scenarios.map((s, i) => {
+      // Build probability transfers with resulting distribution
+      const transfers: ProbabilityTransfer[] = (s.probabilityTransfers || [])
+        .map((t) => {
+          const fromCandidate = typeof t.fromOutcome === "string" ? t.fromOutcome : defaultFrom;
+          const toCandidate = typeof t.toOutcome === "string" ? t.toOutcome : defaultTo;
+
+          const fromOutcome = knownOutcomeIds.has(fromCandidate) ? fromCandidate : defaultFrom;
+          let toOutcome = knownOutcomeIds.has(toCandidate) ? toCandidate : defaultTo;
+
+          if (toOutcome === fromOutcome) {
+            toOutcome = outcomes.find((o) => o.id !== fromOutcome)?.id || defaultTo;
+          }
+
+          return {
+            fromOutcome,
+            toOutcome,
+            transferAmount: clamp(t.transferAmount || 0.1, 0, 1),
+            triggerCondition: t.triggerCondition || "Unknown trigger",
+            likelihood: clamp(t.likelihood || 0.5, 0, 1),
+          };
+        })
+        .filter((t) => t.fromOutcome !== t.toOutcome);
+
+      // Compute resulting distribution if this scenario occurs
+      const resultingDistribution = computeScenarioResult(
+        outcomes,
+        transfers.length > 0
+          ? transfers
+          : [
+              {
+                fromOutcome: defaultFrom,
+                toOutcome: defaultTo,
+                transferAmount: 0.1,
+                triggerCondition: "Fallback transfer",
+                likelihood: 0.5,
+              },
+            ]
+      );
+
+      return {
+        id: s.id || `bs_mo_${i + 1}`,
+        name: s.name || `Scenario ${i + 1}`,
+        description: s.description || "Unknown scenario",
+        category: validateCategory(s.category || "other"),
+        probability: clamp(s.probability || 0.05, 0.01, 0.3),
+        probabilityTransfers: transfers,
+        resultingDistribution,
+        warningIndicators: s.warningIndicators || [],
+        whyOftenMissed: s.whyOftenMissed,
+      };
+    });
+
+    debugLog("runMultiOutcomeScenarioGeneration", "Scenario generation complete", {
+      scenarioCount: validatedScenarios.length,
+      durationMs: Date.now() - startTime,
+    });
+
+    return {
+      scenarios: validatedScenarios,
+      tokens: result.usage.totalTokens,
+    };
+  } catch (error) {
+    debugError("runMultiOutcomeScenarioGeneration", "Error", error);
+    return {
+      scenarios: createMultiOutcomeFallbackScenarios(outcomes),
+      tokens: 0,
+    };
+  }
+}
+
+// Create fallback scenarios for multi-outcome
+function createMultiOutcomeFallbackScenarios(
+  outcomes: Array<{ id: string; label: string; currentProb: number }>
+): MultiOutcomeBlackSwanScenario[] {
+  const scenarios: MultiOutcomeBlackSwanScenario[] = [];
+
+  // Generate a few generic scenarios
+  for (let i = 0; i < Math.min(3, outcomes.length - 1); i++) {
+    const fromOutcome = outcomes[i];
+    const toOutcome = outcomes[(i + 1) % outcomes.length];
+
+    scenarios.push({
+      id: `bs_fallback_${i + 1}`,
+      name: `${fromOutcome.label} Disruption`,
+      description: `Major disruption affecting ${fromOutcome.label}, shifting probability to alternatives`,
+      category: "other",
+      probability: 0.05,
+      probabilityTransfers: [
+        {
+          fromOutcome: fromOutcome.id,
+          toOutcome: toOutcome.id,
+          transferAmount: 0.3,
+          triggerCondition: `Significant negative event for ${fromOutcome.label}`,
+          likelihood: 0.5,
+        },
+      ],
+      resultingDistribution: computeScenarioResult(outcomes, [
+        {
+          fromOutcome: fromOutcome.id,
+          toOutcome: toOutcome.id,
+          transferAmount: 0.3,
+          triggerCondition: "Generic disruption",
+          likelihood: 0.5,
+        },
+      ]),
+      warningIndicators: ["Early warning signs not specified"],
+      whyOftenMissed: "Fallback scenario - detailed analysis unavailable",
+    });
+  }
+
+  return scenarios;
+}
+
+// Compute resulting distribution after probability transfers
+function computeScenarioResult(
+  outcomes: Array<{ id: string; currentProb: number }>,
+  transfers: ProbabilityTransfer[]
+): ProbabilityDistribution {
+  const probs: Record<string, number> = {};
+
+  // Start with current probabilities
+  for (const o of outcomes) {
+    probs[o.id] = o.currentProb;
+  }
+
+  // Apply transfers
+  for (const t of transfers) {
+    const amount = probs[t.fromOutcome] * t.transferAmount;
+    probs[t.fromOutcome] -= amount;
+    probs[t.toOutcome] = (probs[t.toOutcome] || 0) + amount;
+  }
+
+  // Normalize and build distribution
+  const total = Object.values(probs).reduce((sum, p) => sum + Math.max(0, p), 0);
+  const normalized = normalizeProbabilities(
+    Object.entries(probs).map(([outcomeId, probability]) => ({
+      outcomeId,
+      probability: Math.max(0, probability / (total || 1)),
+    }))
+  );
+
+  return {
+    outcomes: normalized, // normalizeProbabilities returns OutcomeProbability[] directly
+  };
+}
+
+// Analyze correlations between outcomes
+async function runCorrelationAnalysis(
+  ctx: MultiOutcomeLayer4Context,
+  questionContext: string,
+  outcomes: Array<{ id: string; label: string }>
+): Promise<{ correlations: OutcomeCorrelation[]; tokens: number }> {
+  const startTime = Date.now();
+
+  debugLog("runCorrelationAnalysis", "Analyzing outcome correlations", {
+    outcomeCount: outcomes.length,
+  });
+
+  ctx.onProgress?.("correlation_analysis", "Analyzing outcome correlations...");
+
+  try {
+    const result = await callReasoningModel(
+      ctx.reasoningModel,
+      MULTI_OUTCOME_CORRELATION_SYSTEM,
+      multiOutcomeCorrelationUser(questionContext, outcomes),
+      {
+        temperature: CONFIG.temperature,
+        maxTokens: CONFIG.maxReasoningTokens,
+        reasoning: true,
+      }
+    );
+
+    interface RawCorrelation {
+      outcome1?: string;
+      outcome2?: string;
+      correlation?: number;
+      mechanism?: string;
+    }
+
+    const parsed = extractJson<{ correlations: RawCorrelation[] }>(result.content);
+
+    if (!parsed?.correlations) {
+      debugError("runCorrelationAnalysis", "Failed to parse correlations");
+      return { correlations: [], tokens: result.usage.totalTokens };
+    }
+
+    const validatedCorrelations: OutcomeCorrelation[] = parsed.correlations
+      .filter((c) => c.outcome1 && c.outcome2 && c.correlation !== undefined)
+      .map((c) => ({
+        outcome1: c.outcome1!,
+        outcome2: c.outcome2!,
+        correlation: clamp(c.correlation!, -1, 1),
+        mechanism: c.mechanism || "Unknown mechanism",
+      }));
+
+    debugLog("runCorrelationAnalysis", "Correlation analysis complete", {
+      correlationCount: validatedCorrelations.length,
+      durationMs: Date.now() - startTime,
+    });
+
+    return {
+      correlations: validatedCorrelations,
+      tokens: result.usage.totalTokens,
+    };
+  } catch (error) {
+    debugError("runCorrelationAnalysis", "Error", error);
+    return { correlations: [], tokens: 0 };
+  }
+}
+
+// Compute tail-risk adjusted distribution
+async function computeTailRiskAdjustedDistribution(
+  ctx: MultiOutcomeLayer4Context,
+  outcomes: Array<{ id: string; label: string; currentProb: number; isOther?: boolean }>,
+  scenarios: MultiOutcomeBlackSwanScenario[],
+  correlations: OutcomeCorrelation[]
+): Promise<{ distribution: ProbabilityDistribution; tokens: number }> {
+  const startTime = Date.now();
+
+  debugLog("computeTailRiskAdjustedDistribution", "Computing adjusted distribution", {
+    outcomeCount: outcomes.length,
+    scenarioCount: scenarios.length,
+    correlationCount: correlations.length,
+  });
+
+  ctx.onProgress?.("tail_adjustment", "Computing tail-risk adjusted distribution...");
+
+  try {
+    const result = await callReasoningModel(
+      ctx.reasoningModel,
+      MULTI_OUTCOME_TAIL_ADJUSTMENT_SYSTEM,
+      multiOutcomeTailAdjustmentUser(outcomes, scenarios, correlations),
+      {
+        temperature: CONFIG.temperature,
+        maxTokens: CONFIG.maxReasoningTokens,
+        reasoning: true,
+      }
+    );
+
+    interface RawAdjustment {
+      outcomeId?: string;
+      probability?: number;
+      adjustment?: number;
+      reasoning?: string;
+    }
+
+    const parsed = extractJson<{ adjustedDistribution: RawAdjustment[] }>(result.content);
+
+    if (!parsed?.adjustedDistribution) {
+      debugError("computeTailRiskAdjustedDistribution", "Failed to parse adjustment");
+      // Return current distribution as fallback
+      return {
+        distribution: {
+          outcomes: outcomes.map((o) => ({
+            outcomeId: o.id,
+            probability: o.currentProb,
+            confidence: 0.7,
+          })),
+        },
+        tokens: result.usage.totalTokens,
+      };
+    }
+
+    // Build a complete adjusted distribution aligned to known outcomes only.
+    const knownOutcomeIds = new Set(outcomes.map((o) => o.id));
+    const adjustedByOutcome = new Map<string, number>(
+      outcomes.map((o) => [o.id, clamp(o.currentProb, 0, 1)])
+    );
+
+    let validAdjustments = 0;
+    for (const item of parsed.adjustedDistribution) {
+      const outcomeId = typeof item.outcomeId === "string" ? item.outcomeId : "";
+      const probability = typeof item.probability === "number" ? item.probability : NaN;
+      if (knownOutcomeIds.has(outcomeId) && Number.isFinite(probability)) {
+        adjustedByOutcome.set(outcomeId, clamp(probability, 0, 1));
+        validAdjustments += 1;
+      }
+    }
+
+    if (validAdjustments === 0) {
+      debugError("computeTailRiskAdjustedDistribution", "No valid adjusted outcomes parsed; using pre-adjustment distribution");
+      return {
+        distribution: {
+          outcomes: outcomes.map((o) => ({
+            outcomeId: o.id,
+            probability: o.currentProb,
+            confidence: 0.7,
+          })),
+        },
+        tokens: result.usage.totalTokens,
+      };
+    }
+
+    // Normalize all known outcomes so probabilities remain exhaustive.
+    const normalized = normalizeProbabilities(
+      outcomes.map((o) => ({
+        outcomeId: o.id,
+        probability: adjustedByOutcome.get(o.id) ?? 0,
+      }))
+    );
+
+    debugLog("computeTailRiskAdjustedDistribution", "Tail adjustment complete", {
+      durationMs: Date.now() - startTime,
+    });
+
+    return {
+      distribution: { outcomes: normalized }, // Wrap in ProbabilityDistribution
+      tokens: result.usage.totalTokens,
+    };
+  } catch (error) {
+    debugError("computeTailRiskAdjustedDistribution", "Error", error);
+    return {
+      distribution: {
+        outcomes: outcomes.map((o) => ({
+          outcomeId: o.id,
+          probability: o.currentProb,
+          confidence: 0.7,
+        })),
+      },
+      tokens: 0,
+    };
+  }
+}
+
+/**
+ * Execute Multi-Outcome Layer 4: Black Swan with Probability Transfers
+ *
+ * Three-phase process:
+ * 1. Generate scenarios with probability transfers between outcomes
+ * 2. Analyze outcome correlations (competitive vs complementary)
+ * 3. Compute tail-risk adjusted distribution
+ */
+export async function executeMultiOutcomeLayer4(
+  ctx: MultiOutcomeLayer4Context,
+  layer1Output: MultiOutcomeLayer1Output,
+  layer3Output: MultiOutcomeLayer3Output
+): Promise<MultiOutcomeLayer4Output> {
+  const startTime = Date.now();
+  let totalTokens = 0;
+
+  debugLog("executeMultiOutcomeLayer4", "=== MULTI-OUTCOME LAYER 4 STARTED ===", {
+    forecastId: ctx.forecastId,
+    outcomeCount: ctx.outcomes.length,
+  });
+
+  ctx.onProgress?.("multi_blackswan_start", "Starting multi-outcome black swan analysis...");
+
+  const questionContext = layer1Output.parsedQuestion.clarifiedQuestion;
+  const timeframe = layer1Output.parsedQuestion.timeHorizon;
+
+  // Build outcomes with current probabilities from Layer 3
+  const outcomesWithProbs = layer3Output.synthesizedDistribution.outcomes.map((o) => {
+    const def = ctx.outcomes.find((d) => d.id === o.outcomeId);
+    return {
+      id: o.outcomeId,
+      label: def?.label || o.outcomeId,
+      currentProb: o.probability,
+      isOther: def?.isOther || false,
+    };
+  });
+
+  // Phase 1: Generate scenarios with probability transfers
+  const { scenarios, tokens: scenarioTokens } = await runMultiOutcomeScenarioGeneration(
+    ctx,
+    questionContext,
+    outcomesWithProbs,
+    timeframe
+  );
+  totalTokens += scenarioTokens;
+
+  // Phase 2: Analyze outcome correlations
+  const { correlations, tokens: correlationTokens } = await runCorrelationAnalysis(
+    ctx,
+    questionContext,
+    outcomesWithProbs
+  );
+  totalTokens += correlationTokens;
+
+  // Phase 3: Compute tail-risk adjusted distribution
+  const { distribution: tailRiskAdjustedDistribution, tokens: adjustmentTokens } =
+    await computeTailRiskAdjustedDistribution(ctx, outcomesWithProbs, scenarios, correlations);
+  totalTokens += adjustmentTokens;
+
+  const totalDuration = Date.now() - startTime;
+
+  const output: MultiOutcomeLayer4Output = {
+    scenarios,
+    outcomeCorrelations: correlations,
+    tailRiskAdjustedDistribution,
+    researchFindings: {
+      historicalEvents: [],
+      expertAnalyses: [],
+    },
+    metadata: {
+      scenarioGenerationDurationMs: Math.floor(totalDuration * 0.4),
+      researchDurationMs: Math.floor(totalDuration * 0.3),
+      assessmentDurationMs: Math.floor(totalDuration * 0.3),
+      totalDurationMs: totalDuration,
+      tokensUsed: totalTokens,
+      totalSearches: 0,
+      successfulSearches: 0,
+      researchRounds: 1,
+    },
+  };
+
+  debugLog("executeMultiOutcomeLayer4", "=== MULTI-OUTCOME LAYER 4 COMPLETE ===", {
+    scenarioCount: scenarios.length,
+    correlationCount: correlations.length,
+    durationMs: totalDuration,
+  });
+
+  ctx.onProgress?.("multi_layer4_complete", "Multi-outcome black swan analysis complete");
 
   return output;
 }

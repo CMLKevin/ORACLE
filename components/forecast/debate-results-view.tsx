@@ -192,15 +192,19 @@ function ConvergenceSummary({
   layer2Stats: Layer2Output["aggregateStats"];
   layer3FinalEstimates: number[];
 }) {
-  // Calculate Layer 3 final median
+  // Calculate Layer 3 final median with null guards
   const sorted = [...layer3FinalEstimates].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  const layer3Median =
-    sorted.length % 2 !== 0
+  const layer3Median = (() => {
+    if (sorted.length === 0) return layer2Stats?.median ?? 0.5;
+    if (sorted.length === 1) return sorted[0];
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 !== 0
       ? sorted[mid]
       : (sorted[mid - 1] + sorted[mid]) / 2;
+  })();
 
-  const estimateChange = layer3Median - layer2Stats.median;
+  const layer2Median = layer2Stats?.median ?? 0.5;
+  const estimateChange = layer3Median - layer2Median;
   const percentageChange = (metrics.convergenceScore * 100).toFixed(0);
 
   return (
@@ -222,7 +226,7 @@ function ConvergenceSummary({
           <div className="text-center">
             <p className="text-xs text-muted-foreground mb-1">Layer 2 Median</p>
             <p className="text-2xl font-bold">
-              {formatProbability(layer2Stats.median)}
+              {formatProbability(layer2Median)}
             </p>
           </div>
           <ArrowRight className="h-6 w-6 text-muted-foreground" />
@@ -278,7 +282,13 @@ function ConvergenceSummary({
           />
           <MetricCard
             label="Range Compression"
-            value={`${(layer2Stats.range[1] - layer2Stats.range[0]).toFixed(2)} -> ${(Math.max(...layer3FinalEstimates) - Math.min(...layer3FinalEstimates)).toFixed(2)}`}
+            value={(() => {
+              const layer2Range = layer2Stats?.range ?? [0.5, 0.5];
+              const layer3Range = layer3FinalEstimates.length > 0
+                ? [Math.min(...layer3FinalEstimates), Math.max(...layer3FinalEstimates)]
+                : [0.5, 0.5];
+              return `${(layer2Range[1] - layer2Range[0]).toFixed(2)} -> ${(layer3Range[1] - layer3Range[0]).toFixed(2)}`;
+            })()}
             icon={Zap}
           />
         </div>

@@ -1,6 +1,99 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { runForecastPipeline, getForecastForPipeline } from "@/lib/oracle/pipeline";
+import {
+  runForecastPipeline,
+  runMultiOutcomeForecastPipeline,
+  getForecastForPipeline,
+  type OutcomeDefinition,
+} from "@/lib/oracle/pipeline";
+import {
+  safeParseLayer1Output,
+  safeParseLayer2Output,
+  safeParseLayer3Output,
+  safeParseLayer4Output,
+  type Layer1Output,
+  type Layer2Output,
+  type Layer3Output,
+  type Layer4Output,
+} from "@/lib/oracle/types";
+import { safeJsonParse } from "@/lib/utils";
+
+type ValidatedLayerParse<T> = { success: true; data: T } | { success: false; error: string };
+
+function isValidResetLayer(value: unknown): value is number {
+  return Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 5;
+}
+
+function parseOutcomes(outcomesJson: string): OutcomeDefinition[] | null {
+  try {
+    const parsed = JSON.parse(outcomesJson);
+    if (!Array.isArray(parsed)) return null;
+    if (parsed.length < 2 || parsed.length > 8) return null;
+
+    const ids = new Set<string>();
+    let otherCount = 0;
+
+    for (const outcome of parsed) {
+      if (
+        typeof outcome?.id !== "string" ||
+        !outcome.id.trim() ||
+        typeof outcome?.label !== "string" ||
+        !outcome.label.trim() ||
+        typeof outcome?.order !== "number" ||
+        !Number.isInteger(outcome.order) ||
+        typeof outcome?.isOther !== "boolean"
+      ) {
+        return null;
+      }
+
+      if (ids.has(outcome.id)) return null;
+      ids.add(outcome.id);
+
+      if (outcome?.isOther === true) {
+        otherCount += 1;
+      }
+    }
+
+    if (otherCount !== 1) return null;
+
+    return parsed as OutcomeDefinition[];
+  } catch {
+    return null;
+  }
+}
+
+async function markForecastFailed(id: string, errorMessage: string): Promise<void> {
+  try {
+    await db.forecast.update({
+      where: { id },
+      data: {
+        status: "FAILED",
+        errorMessage: errorMessage.slice(0, 1000),
+      },
+    });
+  } catch (dbError) {
+    console.error(`Failed to update forecast ${id} status to FAILED:`, dbError);
+  }
+}
+
+function parseStoredLayer<T>(
+  raw: string | null,
+  layerName: string,
+  parser: (data: unknown) => { success: true; data: T } | { success: false; error: unknown }
+): ValidatedLayerParse<T> {
+  if (!raw) {
+    return { success: false, error: `Missing required ${layerName} output for retry` };
+  }
+
+  const parsedJson = safeJsonParse<unknown>(raw, null);
+  const parsed = parser(parsedJson);
+
+  if (!parsed.success) {
+    return { success: false, error: `Invalid ${layerName} output format; retry from an earlier layer` };
+  }
+
+  return { success: true, data: parsed.data };
+}
 
 export async function POST(
   request: NextRequest,
@@ -9,7 +102,7 @@ export async function POST(
   try {
     const { id } = params;
     const body = await request.json().catch(() => ({}));
-    const { resetToLayer } = body as { resetToLayer?: number };
+    const { resetToLayer } = body as { resetToLayer?: unknown };
 
     // Fetch forecast
     const forecast = await db.forecast.findUnique({
@@ -40,41 +133,126 @@ export async function POST(
       );
     }
 
+    // Validate reset layer input
+    if (resetToLayer !== undefined && !isValidResetLayer(resetToLayer)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: {
+            code: "INVALID_INPUT",
+            message: "resetToLayer must be an integer between 0 and 5",
+          },
+        },
+        { status: 400 }
+      );
+    }
+
+    const resolvedResetLayer = (resetToLayer as number | undefined) ?? 0;
+    const isMultiOutcome = forecast.questionType === "multi_outcome";
+
+    // Multi-outcome pipeline does not currently support partial layer resume.
+    if (isMultiOutcome && resolvedResetLayer > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: {
+            code: "UNSUPPORTED_OPERATION",
+            message:
+              "Layer-specific retry is not supported for multi-outcome forecasts. Retry from beginning.",
+          },
+        },
+        { status: 400 }
+      );
+    }
+
+    // Validate and cache prerequisite layer outputs BEFORE we clear fields.
+    let layer1Output: Layer1Output | undefined;
+    let layer2Output: Layer2Output | undefined;
+    let layer3Output: Layer3Output | undefined;
+    let layer4Output: Layer4Output | undefined;
+
+    if (!isMultiOutcome && resolvedResetLayer >= 2) {
+      const parsed = parseStoredLayer(forecast.decomposition, "Layer 1", safeParseLayer1Output);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { success: false, error: { code: "MISSING_LAYER_DATA", message: parsed.error } },
+          { status: 400 }
+        );
+      }
+      layer1Output = parsed.data;
+    }
+
+    if (!isMultiOutcome && resolvedResetLayer >= 3) {
+      const parsed = parseStoredLayer(forecast.swarmEstimates, "Layer 2", safeParseLayer2Output);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { success: false, error: { code: "MISSING_LAYER_DATA", message: parsed.error } },
+          { status: 400 }
+        );
+      }
+      layer2Output = parsed.data;
+    }
+
+    if (!isMultiOutcome && resolvedResetLayer >= 4) {
+      const parsed = parseStoredLayer(forecast.debateTranscript, "Layer 3", safeParseLayer3Output);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { success: false, error: { code: "MISSING_LAYER_DATA", message: parsed.error } },
+          { status: 400 }
+        );
+      }
+      layer3Output = parsed.data;
+    }
+
+    if (!isMultiOutcome && resolvedResetLayer >= 5 && forecast.enableBlackSwan) {
+      const parsed = parseStoredLayer(forecast.blackSwans, "Layer 4", safeParseLayer4Output);
+      if (!parsed.success) {
+        return NextResponse.json(
+          { success: false, error: { code: "MISSING_LAYER_DATA", message: parsed.error } },
+          { status: 400 }
+        );
+      }
+      layer4Output = parsed.data;
+    }
+
     // Determine what to reset based on resetToLayer parameter
     const updateData: Record<string, unknown> = {
       status: "PENDING",
       errorMessage: null,
-      updatedAt: new Date(),
+      startedAt: null,
+      completedAt: null,
+      totalTokensUsed: 0,
+      finalDistribution: null,
     };
 
     // If resetToLayer is specified and valid, preserve data from completed layers
-    if (resetToLayer !== undefined && resetToLayer >= 0 && resetToLayer <= 5) {
-      updateData.currentLayer = resetToLayer;
+    if (resolvedResetLayer > 0) {
+      updateData.currentLayer = resolvedResetLayer;
 
       // Clear data from failed layer onwards
-      if (resetToLayer <= 1) {
+      if (resolvedResetLayer <= 1) {
         updateData.decomposition = null;
         updateData.swarmEstimates = null;
         updateData.debateTranscript = null;
         updateData.blackSwans = null;
         updateData.calibration = null;
         updateData.finalDistribution = null;
-      } else if (resetToLayer <= 2) {
+      } else if (resolvedResetLayer <= 2) {
         updateData.swarmEstimates = null;
         updateData.debateTranscript = null;
         updateData.blackSwans = null;
         updateData.calibration = null;
         updateData.finalDistribution = null;
-      } else if (resetToLayer <= 3) {
+      } else if (resolvedResetLayer <= 3) {
         updateData.debateTranscript = null;
         updateData.blackSwans = null;
         updateData.calibration = null;
         updateData.finalDistribution = null;
-      } else if (resetToLayer <= 4) {
+      } else if (resolvedResetLayer <= 4) {
         updateData.blackSwans = null;
         updateData.calibration = null;
         updateData.finalDistribution = null;
-      } else if (resetToLayer <= 5) {
+      } else if (resolvedResetLayer <= 5) {
         updateData.calibration = null;
         updateData.finalDistribution = null;
       }
@@ -86,10 +264,6 @@ export async function POST(
       updateData.debateTranscript = null;
       updateData.blackSwans = null;
       updateData.calibration = null;
-      updateData.finalDistribution = null;
-      updateData.startedAt = null;
-      updateData.completedAt = null;
-      updateData.totalTokensUsed = 0;
     }
 
     // Update forecast to reset state
@@ -111,27 +285,84 @@ export async function POST(
       );
     }
 
-    // Start pipeline in background (non-blocking)
-    runForecastPipeline(
-      id,
-      updatedForecast.statusQuo,
-      updatedForecast.resolutionConditions,
-      updatedForecast.webResearchModel,
-      updatedForecast.reasoningModel,
-      { enableBlackSwan: updatedForecast.enableBlackSwan }
-    ).catch((error) => {
-      console.error(`Pipeline retry failed for forecast ${id}:`, error);
-    });
+    // Start appropriate pipeline in background (non-blocking)
+    if (isMultiOutcome) {
+      if (!updatedForecast.outcomes) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "INVALID_OUTCOMES",
+              message: "Missing outcomes configuration for multi-outcome forecast",
+            },
+          },
+          { status: 400 }
+        );
+      }
+
+      const outcomes = parseOutcomes(updatedForecast.outcomes);
+      if (!outcomes || outcomes.length < 2) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "INVALID_OUTCOMES",
+              message: "Failed to parse outcomes configuration or insufficient outcomes",
+            },
+          },
+          { status: 400 }
+        );
+      }
+
+      runMultiOutcomeForecastPipeline(
+        id,
+        updatedForecast.statusQuo,
+        updatedForecast.resolutionConditions,
+        updatedForecast.webResearchModel,
+        updatedForecast.reasoningModel,
+        outcomes,
+        { enableBlackSwan: updatedForecast.enableBlackSwan }
+      ).catch(async (error) => {
+        const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
+        console.error(`Multi-outcome retry failed for forecast ${id}:`, errorMessage);
+        await markForecastFailed(id, errorMessage);
+      });
+    } else {
+      runForecastPipeline(
+        id,
+        updatedForecast.statusQuo,
+        updatedForecast.resolutionConditions,
+        updatedForecast.webResearchModel,
+        updatedForecast.reasoningModel,
+        {
+          enableBlackSwan: updatedForecast.enableBlackSwan,
+          ...(resolvedResetLayer > 0
+            ? {
+                startFromLayer: resolvedResetLayer as 1 | 2 | 3 | 4 | 5,
+                layer1Output,
+                layer2Output,
+                layer3Output,
+                layer4Output,
+              }
+            : {}),
+        }
+      ).catch(async (error) => {
+        const errorMessage = error instanceof Error ? error.message : "Unknown pipeline error";
+        console.error(`Binary retry failed for forecast ${id}:`, errorMessage);
+        await markForecastFailed(id, errorMessage);
+      });
+    }
 
     return NextResponse.json({
       success: true,
-      message: resetToLayer !== undefined
-        ? `Forecast retry started from layer ${resetToLayer}`
+      message: resolvedResetLayer > 0
+        ? `Forecast retry started from layer ${resolvedResetLayer}`
         : "Forecast retry started from beginning",
       data: {
         id,
         status: "RUNNING",
-        resetFromLayer: resetToLayer ?? 0,
+        questionType: isMultiOutcome ? "multi_outcome" : "binary",
+        resetFromLayer: resolvedResetLayer,
       },
     });
   } catch (error) {
@@ -164,6 +395,8 @@ export async function GET(
         status: true,
         currentLayer: true,
         errorMessage: true,
+        questionType: true,
+        enableBlackSwan: true,
         decomposition: true,
         swarmEstimates: true,
         debateTranscript: true,
@@ -192,9 +425,25 @@ export async function GET(
 
     // Determine retry options
     const canRetry = forecast.status === "FAILED";
-    const retryOptions = canRetry
-      ? [
-          { layer: 0, label: "Retry from beginning", description: "Start the entire forecast process over" },
+    let retryOptions: Array<{ layer: number; label: string; description: string }> = [];
+
+    if (canRetry) {
+      // Multi-outcome currently supports full restart only.
+      if (forecast.questionType === "multi_outcome") {
+        retryOptions = [
+          {
+            layer: 0,
+            label: "Retry from beginning",
+            description: "Restart the full multi-outcome pipeline",
+          },
+        ];
+      } else {
+        retryOptions = [
+          {
+            layer: 0,
+            label: "Retry from beginning",
+            description: "Start the entire forecast process over",
+          },
           ...(completedLayers.includes(1)
             ? [{ layer: 2, label: "Retry from Swarm", description: "Keep decomposition, retry estimation" }]
             : []),
@@ -202,13 +451,20 @@ export async function GET(
             ? [{ layer: 3, label: "Retry from Debate", description: "Keep swarm estimates, retry debate" }]
             : []),
           ...(completedLayers.includes(3)
-            ? [{ layer: 4, label: "Retry from Black Swan", description: "Keep debate results, retry black swan" }]
+            ? [{
+                layer: 4,
+                label: forecast.enableBlackSwan ? "Retry from Black Swan" : "Retry from Calibration",
+                description: forecast.enableBlackSwan
+                  ? "Keep debate results, retry black swan"
+                  : "Keep debate results, retry final calibration",
+              }]
             : []),
-          ...(completedLayers.includes(3)
+          ...(forecast.enableBlackSwan && completedLayers.includes(4)
             ? [{ layer: 5, label: "Retry from Calibration", description: "Keep all analysis, retry final calibration" }]
             : []),
-        ]
-      : [];
+        ];
+      }
+    }
 
     return NextResponse.json({
       success: true,
@@ -219,6 +475,7 @@ export async function GET(
         errorMessage: forecast.errorMessage,
         canRetry,
         completedLayers,
+        questionType: forecast.questionType || "binary",
         retryOptions,
       },
     });

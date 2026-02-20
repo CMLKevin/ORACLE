@@ -12,8 +12,11 @@ import {
   HelpCircle,
   Save,
   AlertTriangle,
+  AlertCircle,
+  List,
+  ToggleLeft,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
   useFormPersistence,
@@ -28,13 +31,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { Separator } from "@/components/ui/separator";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ModelSelector } from "@/components/settings/model-selector";
+import { OutcomeEditor, createInitialMultiOutcomes } from "@/components/forecast/outcome-editor";
 import { useToast } from "@/components/ui/use-toast";
 import { cn } from "@/lib/utils";
 import {
   forecastInputSchema,
   ForecastInputSchema,
   getCharacterCountStatus,
+  type OutcomeDefinitionSchema,
 } from "@/lib/validations";
 import {
   WEB_RESEARCH_MODELS,
@@ -45,6 +51,7 @@ import {
   estimateTokenUsage,
 } from "@/lib/models";
 import { useSettingsStore } from "@/lib/store";
+import type { QuestionType } from "@/lib/oracle/types";
 
 export function ForecastInputForm() {
   const router = useRouter();
@@ -67,6 +74,8 @@ export function ForecastInputForm() {
       webResearchModel: defaultWebModel || DEFAULT_WEB_RESEARCH_MODEL,
       reasoningModel: defaultReasonModel || DEFAULT_REASONING_MODEL,
       enableBlackSwan: true,
+      questionType: "binary",
+      outcomes: undefined,
     },
   });
 
@@ -78,6 +87,37 @@ export function ForecastInputForm() {
     formState: { errors, isSubmitting, isDirty },
   } = form;
 
+  // Watch form values
+  const statusQuo = watch("statusQuo");
+  const resolutionConditions = watch("resolutionConditions");
+  const webResearchModel = watch("webResearchModel");
+  const reasoningModel = watch("reasoningModel");
+  const enableBlackSwan = watch("enableBlackSwan");
+  const questionType = watch("questionType") as QuestionType;
+  const watchedOutcomes = watch("outcomes");
+
+  // Local state for multi-outcome editing (separate from form to allow interactive editing)
+  const [multiOutcomes, setMultiOutcomes] = useState<OutcomeDefinitionSchema[]>(
+    createInitialMultiOutcomes()
+  );
+  const [outcomeErrors, setOutcomeErrors] = useState<string[]>([]);
+
+  // Sync local multiOutcomes with form when form is hydrated from persistence
+  useEffect(() => {
+    if (watchedOutcomes && watchedOutcomes.length > 0) {
+      // Form was hydrated from persistence - sync local state
+      setMultiOutcomes(watchedOutcomes);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // Only run once on mount
+
+  // Ensure form outcomes stay in sync when questionType is multi_outcome
+  useEffect(() => {
+    if (questionType === "multi_outcome") {
+      setValue("outcomes", multiOutcomes, { shouldValidate: false });
+    }
+  }, [questionType, multiOutcomes, setValue]);
+
   // Form persistence - auto-save draft to localStorage
   const { hasSavedDraft, lastSavedAt, clearDraft } = useFormPersistence({
     key: "forecast-input",
@@ -88,11 +128,40 @@ export function ForecastInputForm() {
   // Warn before leaving with unsaved changes
   useUnsavedChangesWarning(isDirty && !hasSavedDraft);
 
-  const statusQuo = watch("statusQuo");
-  const resolutionConditions = watch("resolutionConditions");
-  const webResearchModel = watch("webResearchModel");
-  const reasoningModel = watch("reasoningModel");
-  const enableBlackSwan = watch("enableBlackSwan");
+  // Handler for question type change
+  const handleQuestionTypeChange = useCallback(
+    (newType: QuestionType) => {
+      setValue("questionType", newType);
+      if (newType === "multi_outcome") {
+        // Set outcomes to current multi-outcome state
+        setValue("outcomes", multiOutcomes);
+      } else {
+        // Clear outcomes for binary
+        setValue("outcomes", undefined);
+      }
+      setOutcomeErrors([]);
+    },
+    [setValue, multiOutcomes]
+  );
+
+  // Handler for outcome changes
+  const handleOutcomesChange = useCallback(
+    (newOutcomes: OutcomeDefinitionSchema[]) => {
+      setMultiOutcomes(newOutcomes);
+      if (questionType === "multi_outcome") {
+        setValue("outcomes", newOutcomes);
+      }
+      // Validate outcomes
+      const errors: string[] = [];
+      const nonOtherOutcomes = newOutcomes.filter((o) => !o.isOther);
+      const emptyLabels = nonOtherOutcomes.filter((o) => !o.label.trim());
+      if (emptyLabels.length > 0) {
+        errors.push(`${emptyLabels.length} outcome(s) missing labels`);
+      }
+      setOutcomeErrors(errors);
+    },
+    [questionType, setValue]
+  );
 
   const statusQuoStatus = getCharacterCountStatus(statusQuo || "", 50, 5000);
   const resolutionStatus = getCharacterCountStatus(
@@ -231,6 +300,82 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
                   </span>
                 )}
               </div>
+            </CardContent>
+          </Card>
+
+          {/* Question Type Selector */}
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-base font-medium">
+                  Question Type
+                </CardTitle>
+                <HelpCircle className="h-4 w-4 text-muted-foreground" />
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <RadioGroup
+                value={questionType}
+                onValueChange={(value) => handleQuestionTypeChange(value as QuestionType)}
+                className="grid grid-cols-2 gap-4"
+              >
+                <Label
+                  htmlFor="binary"
+                  className={cn(
+                    "flex flex-col items-center justify-center rounded-lg border-2 p-4 cursor-pointer transition-all",
+                    questionType === "binary"
+                      ? "border-primary bg-primary/5"
+                      : "border-muted hover:border-primary/50"
+                  )}
+                >
+                  <RadioGroupItem value="binary" id="binary" className="sr-only" />
+                  <ToggleLeft className="h-6 w-6 mb-2 text-muted-foreground" />
+                  <span className="text-sm font-medium">Binary</span>
+                  <span className="text-xs text-muted-foreground text-center mt-1">
+                    Yes / No outcomes
+                  </span>
+                </Label>
+
+                <Label
+                  htmlFor="multi_outcome"
+                  className={cn(
+                    "flex flex-col items-center justify-center rounded-lg border-2 p-4 cursor-pointer transition-all",
+                    questionType === "multi_outcome"
+                      ? "border-primary bg-primary/5"
+                      : "border-muted hover:border-primary/50"
+                  )}
+                >
+                  <RadioGroupItem value="multi_outcome" id="multi_outcome" className="sr-only" />
+                  <List className="h-6 w-6 mb-2 text-muted-foreground" />
+                  <span className="text-sm font-medium">Multi-Outcome</span>
+                  <span className="text-xs text-muted-foreground text-center mt-1">
+                    2-8 custom outcomes
+                  </span>
+                </Label>
+              </RadioGroup>
+
+              {/* Multi-Outcome Editor */}
+              {questionType === "multi_outcome" && (
+                <div className="mt-4 pt-4 border-t">
+                  <OutcomeEditor
+                    outcomes={multiOutcomes}
+                    onChange={handleOutcomesChange}
+                    maxOutcomes={8}
+                    minOutcomes={2}
+                    errors={outcomeErrors}
+                  />
+                </div>
+              )}
+
+              {/* Validation error for outcomes - only show if no inline errors already displayed */}
+              {errors.outcomes && outcomeErrors.length === 0 && (
+                <Alert variant="destructive" className="py-2">
+                  <AlertCircle className="h-4 w-4" />
+                  <AlertDescription className="text-xs">
+                    {errors.outcomes.message}
+                  </AlertDescription>
+                </Alert>
+              )}
             </CardContent>
           </Card>
         </div>
