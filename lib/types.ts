@@ -4,7 +4,6 @@ export type ProbabilityConfidence = "very_low" | "low" | "medium" | "high";
 export type ImpactDirection = "increase" | "decrease" | "invalidate";
 
 export interface ForecastInput {
-  statusQuo: string;
   resolutionConditions: string;
   webResearchModel: string;
   reasoningModel: string;

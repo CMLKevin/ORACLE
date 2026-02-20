@@ -973,18 +973,24 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
                 </CardHeader>
                 <CardContent className="space-y-4">
                   <div>
-                    <h4 className="text-sm font-medium mb-2">Status Quo</h4>
-                    <p className="text-sm text-muted-foreground whitespace-pre-wrap leading-relaxed">
-                      {forecast.statusQuo}
-                    </p>
-                  </div>
-                  <Separator />
-                  <div>
-                    <h4 className="text-sm font-medium mb-2">Resolution Criteria</h4>
+                    <h4 className="text-sm font-medium mb-2">Question + Resolution Criteria</h4>
                     <p className="text-sm text-muted-foreground whitespace-pre-wrap leading-relaxed">
                       {forecast.resolutionConditions}
                     </p>
                   </div>
+                  {hasDecomposition &&
+                    (forecast.decomposition as any)?.parsedQuestion && (
+                      <>
+                        <Separator />
+                        <div>
+                          <h4 className="text-sm font-medium mb-2">Auto-Discovered Current Context</h4>
+                          <p className="text-sm text-muted-foreground whitespace-pre-wrap leading-relaxed">
+                            {((forecast.decomposition as any).parsedQuestion?.currentState as string) ||
+                              "Current-state context is inferred dynamically from decomposition and reference-class research."}
+                          </p>
+                        </div>
+                      </>
+                    )}
                 </CardContent>
               </Card>
             </TabsContent>
@@ -1060,8 +1066,8 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
                     output={forecast.calibration as any}
                     question={
                       hasDecomposition
-                        ? (forecast.decomposition as any).parsedQuestion?.target || forecast.statusQuo
-                        : forecast.statusQuo
+                        ? (forecast.decomposition as any).parsedQuestion?.target || forecast.resolutionConditions
+                        : forecast.resolutionConditions
                     }
                   />
                 )}

@@ -79,14 +79,10 @@ export type OutcomeConfigSchema = z.infer<typeof outcomeConfigSchema>;
 
 export const forecastInputSchema = z
   .object({
-    statusQuo: z
-      .string()
-      .min(50, "Status quo must be at least 50 characters")
-      .max(5000, "Status quo must be less than 5000 characters"),
     resolutionConditions: z
       .string()
-      .min(20, "Resolution conditions must be at least 20 characters")
-      .max(2000, "Resolution conditions must be less than 2000 characters"),
+      .min(80, "Question + resolution criteria must be at least 80 characters")
+      .max(5000, "Question + resolution criteria must be less than 5000 characters"),
     webResearchModel: z
       .string()
       .refine(

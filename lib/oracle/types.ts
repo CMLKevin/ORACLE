@@ -226,7 +226,7 @@ export interface ResearchLoopState {
 
 export interface Layer1Context {
   forecastId: string;
-  statusQuo: string;
+  statusQuo?: string;
   resolutionConditions: string;
   webResearchModel: string;
   reasoningModel: string;
@@ -234,6 +234,7 @@ export interface Layer1Context {
 }
 
 export type Layer1Step =
+  | "context_discovery"
   | "parsing"
   | "decomposition"
   | "research_planning"
@@ -1412,6 +1413,7 @@ export const MultiOutcomeLayer1OutputSchema = z.object({
     clarifiedQuestion: z.string(),
     timeHorizon: z.string(),
     resolutionCriteria: z.array(z.string()),
+    currentState: z.string().optional(),
   }),
   outcomeAnalysis: z.array(OutcomeBaseRateSchema),
   sharedFactors: z.array(SharedFactorSchema),

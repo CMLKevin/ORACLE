@@ -54,14 +54,38 @@ FORMAT RULES:
 // Layer 1.1: Question Parsing
 // ============================================================
 
-export const QUESTION_PARSING_SYSTEM = `You parse forecasting questions into structured JSON. Extract: target, timeframe, yes/no conditions, ambiguities, current state. Be precise and concise.`;
+export const CURRENT_STATE_DISCOVERY_SYSTEM = `You perform the initial discovery step for a forecasting problem using only the resolution criteria. Identify the most likely current state, key drivers, and search angles needed for decomposition.`;
 
-export function questionParsingUser(
-  statusQuo: string,
+export function currentStateDiscoveryUser(
   resolutionConditions: string
 ): string {
   return `<input>
-STATUS QUO: ${statusQuo}
+RESOLUTION CRITERIA (includes question): ${resolutionConditions}
+</input>
+
+Infer the forecast question and provide an evidence-seeking current-state brief that will be used for decomposition and research planning.
+
+<schema>
+{
+  "canonicalQuestion": "string - extracted forecasting question",
+  "currentStateSummary": "string - concise current-state narrative with likely key facts",
+  "keyDrivers": ["string array - major factors that could move probability"],
+  "searchAngles": ["string array - concrete search directions for validating current state"]
+}
+</schema>
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
+}
+
+export const QUESTION_PARSING_SYSTEM = `You parse forecasting questions into structured JSON. Extract: target, timeframe, yes/no conditions, ambiguities, current state. Be precise and concise.`;
+
+export function questionParsingUser(
+  discoveredCurrentState: string,
+  resolutionConditions: string
+): string {
+  return `<input>
+AUTO-DISCOVERED CURRENT CONTEXT: ${discoveredCurrentState}
 
 RESOLUTION: ${resolutionConditions}
 </input>
@@ -1525,7 +1549,7 @@ Remember: probabilities across all outcomes MUST sum to 1.0. One outcome is alwa
 ${JSON_CRITICAL_INSTRUCTION}`;
 
 export function multiOutcomeDecompositionUser(
-  statusQuo: string,
+  discoveredCurrentState: string,
   resolutionConditions: string,
   outcomes: Array<{ id: string; label: string; description?: string; isOther: boolean }>
 ): string {
@@ -1533,8 +1557,8 @@ export function multiOutcomeDecompositionUser(
     .map((o, i) => `${i + 1}. ${o.label}${o.isOther ? " [OTHER]" : ""}${o.description ? `: ${o.description}` : ""}`)
     .join("\n");
 
-  return `QUESTION CONTEXT:
-${statusQuo}
+  return `AUTO-DISCOVERED CURRENT CONTEXT:
+${discoveredCurrentState}
 
 RESOLUTION CONDITIONS:
 ${resolutionConditions}
@@ -2160,4 +2184,3 @@ Respond with:
   "synthesisNarrative": "<2-3 sentence summary of the calibration>"
 }`;
 }
-

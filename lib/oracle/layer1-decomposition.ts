@@ -35,6 +35,7 @@ import {
   withLogging,
 } from "./types";
 import {
+  currentStateDiscoveryUser,
   QUESTION_PARSING_SYSTEM,
   questionParsingUser,
   FERMI_DECOMPOSITION_SYSTEM,
@@ -93,24 +94,96 @@ const CONFIG = {
   maxTotalSearches: 24,      // Doubled from 12 for comprehensive research
 };
 
+interface DiscoveredContext {
+  canonicalQuestion: string;
+  currentStateSummary: string;
+  keyDrivers: string[];
+  searchAngles: string[];
+}
+
+async function discoverCurrentStateFromResolution(
+  resolutionConditions: string,
+  webResearchModel: string,
+  onProgress?: Layer1Context["onProgress"]
+): Promise<DiscoveredContext> {
+  onProgress?.("context_discovery", "Auto-discovering current-state context from resolution criteria...");
+
+  try {
+    const result = await callWebResearchModel(
+      webResearchModel,
+      currentStateDiscoveryUser(resolutionConditions)
+    );
+
+    const parsed = extractJson<Partial<DiscoveredContext>>(result.content);
+    if (!parsed) {
+      throw new Error("No JSON discovery payload returned");
+    }
+
+    const fallbackSummary = resolutionConditions.slice(0, 450);
+    return {
+      canonicalQuestion:
+        typeof parsed.canonicalQuestion === "string" && parsed.canonicalQuestion.trim()
+          ? parsed.canonicalQuestion.trim()
+          : fallbackSummary,
+      currentStateSummary:
+        typeof parsed.currentStateSummary === "string" && parsed.currentStateSummary.trim()
+          ? parsed.currentStateSummary.trim()
+          : "Current state will be inferred through decomposition-driven research from the provided resolution criteria.",
+      keyDrivers: Array.isArray(parsed.keyDrivers)
+        ? parsed.keyDrivers.filter((d): d is string => typeof d === "string").slice(0, 8)
+        : [],
+      searchAngles: Array.isArray(parsed.searchAngles)
+        ? parsed.searchAngles.filter((s): s is string => typeof s === "string").slice(0, 8)
+        : [],
+    };
+  } catch (error) {
+    debugError("discoverCurrentStateFromResolution", "Auto-discovery failed, using fallback context", error);
+    const truncated = resolutionConditions.slice(0, 450);
+    return {
+      canonicalQuestion: truncated,
+      currentStateSummary:
+        "Auto-discovery fallback: use decomposition and reference-class research to infer the current state from the resolution criteria.",
+      keyDrivers: [],
+      searchAngles: [],
+    };
+  }
+}
+
 // ============================================================
 // Step 1.1: Question Parsing
 // ============================================================
 
 export async function parseQuestion(
-  ctx: Layer1Context
+  ctx: Layer1Context,
+  discoveredContext: DiscoveredContext
 ): Promise<ParsedQuestion> {
   debugLog("parseQuestion", "Starting question parsing", {
-    statusQuo: ctx.statusQuo?.substring(0, 100) + "...",
+    discoveredSummary: discoveredContext.currentStateSummary?.substring(0, 100) + "...",
     resolutionConditions: ctx.resolutionConditions?.substring(0, 100) + "...",
   });
   ctx.onProgress?.("parsing", "Parsing question structure...");
 
   debugLog("parseQuestion", "Calling reasoning model for question parsing");
+  const parsingContext = [
+    `Canonical Question: ${discoveredContext.canonicalQuestion}`,
+    `Current State Summary: ${discoveredContext.currentStateSummary}`,
+    discoveredContext.keyDrivers.length > 0
+      ? `Key Drivers: ${discoveredContext.keyDrivers.join("; ")}`
+      : "",
+    discoveredContext.searchAngles.length > 0
+      ? `Search Angles: ${discoveredContext.searchAngles.join("; ")}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const result = await callReasoningModel(
     ctx.reasoningModel,
     QUESTION_PARSING_SYSTEM,
-    questionParsingUser(ctx.statusQuo, ctx.resolutionConditions),
+    questionParsingUser(
+      parsingContext,
+      ctx.resolutionConditions
+    ),
     { reasoning: true }
   );
 
@@ -151,6 +224,10 @@ export async function parseQuestion(
     target: validation.data.target,
     timeframe: validation.data.timeframe,
   });
+
+  if (!validation.data.currentState?.trim()) {
+    validation.data.currentState = discoveredContext.currentStateSummary;
+  }
 
   return validation.data;
 }
@@ -921,15 +998,32 @@ export async function executeLayer1(ctx: Layer1Context): Promise<Layer1Output> {
   debugLog("executeLayer1", "=== LAYER 1 EXECUTION STARTED ===", {
     reasoningModel: ctx.reasoningModel,
     webResearchModel: ctx.webResearchModel,
-    statusQuoPreview: ctx.statusQuo?.substring(0, 100) + "...",
+    statusQuoPreview: ctx.statusQuo
+      ? ctx.statusQuo.substring(0, 100) + "..."
+      : "Not provided (auto-discovery mode)",
     resolutionConditionsPreview: ctx.resolutionConditions?.substring(0, 100) + "...",
   });
 
   try {
+    // Step 1.0: Auto-discover current-state context from resolution criteria
+    debugLog("executeLayer1", "Step 1.0: Starting auto-discovery from resolution criteria");
+    const discoveryStart = Date.now();
+    const discoveredContext = await discoverCurrentStateFromResolution(
+      ctx.resolutionConditions,
+      ctx.webResearchModel,
+      ctx.onProgress
+    );
+    debugLog("executeLayer1", "Step 1.0: Auto-discovery complete", {
+      durationMs: Date.now() - discoveryStart,
+      canonicalQuestion: discoveredContext.canonicalQuestion,
+      keyDriverCount: discoveredContext.keyDrivers.length,
+      searchAngleCount: discoveredContext.searchAngles.length,
+    });
+
     // Step 1.1: Parse question
     debugLog("executeLayer1", "Step 1.1: Starting question parsing");
     const step1Start = Date.now();
-    const parsedQuestion = await parseQuestion(ctx);
+    const parsedQuestion = await parseQuestion(ctx, discoveredContext);
     debugLog("executeLayer1", "Step 1.1: Question parsing complete", {
       durationMs: Date.now() - step1Start,
       target: parsedQuestion.target,
@@ -1063,7 +1157,7 @@ export async function executeLayer1(ctx: Layer1Context): Promise<Layer1Output> {
 // ============================================================
 
 export interface MultiOutcomeLayer1Context {
-  statusQuo: string;
+  statusQuo?: string;
   resolutionConditions: string;
   outcomes: OutcomeDefinition[];
   reasoningModel: string;
@@ -1151,7 +1245,8 @@ function mapCorrelationToDirection(correlationType: string): "increases" | "decr
 }
 
 async function decomposeMultiOutcomeQuestion(
-  ctx: MultiOutcomeLayer1Context
+  ctx: MultiOutcomeLayer1Context,
+  discoveredContext: DiscoveredContext
 ): Promise<DecompositionResult> {
   const startTime = Date.now();
   debugLog("decomposeMultiOutcome", "Starting multi-outcome decomposition", {
@@ -1165,7 +1260,7 @@ async function decomposeMultiOutcomeQuestion(
     ctx.reasoningModel,
     MULTI_OUTCOME_DECOMPOSITION_SYSTEM,
     multiOutcomeDecompositionUser(
-      ctx.statusQuo,
+      discoveredContext.currentStateSummary,
       ctx.resolutionConditions,
       ctx.outcomes.map((o) => ({
         id: o.id,
@@ -1246,7 +1341,8 @@ interface OutcomeResearchResult {
 async function researchOutcomeBaseRate(
   ctx: MultiOutcomeLayer1Context,
   outcome: OutcomeDefinition,
-  allOutcomeLabels: string[]
+  allOutcomeLabels: string[],
+  questionContext: string
 ): Promise<OutcomeResearchResult> {
   const startTime = Date.now();
   debugLog("researchOutcome", `Starting research for outcome: ${outcome.label}`, {
@@ -1260,7 +1356,7 @@ async function researchOutcomeBaseRate(
       multiOutcomeBaseRateResearchUser(
         outcome.label,
         outcome.id,
-        ctx.statusQuo,
+        questionContext,
         ctx.resolutionConditions,
         allOutcomeLabels
       )
@@ -1357,7 +1453,8 @@ async function researchOutcomeBaseRate(
 }
 
 async function researchAllOutcomes(
-  ctx: MultiOutcomeLayer1Context
+  ctx: MultiOutcomeLayer1Context,
+  questionContext: string
 ): Promise<OutcomeResearchResult[]> {
   const startTime = Date.now();
   const allLabels = ctx.outcomes.map((o) => o.label);
@@ -1370,7 +1467,9 @@ async function researchAllOutcomes(
 
   // Run research for all outcomes in parallel
   const results = await Promise.all(
-    ctx.outcomes.map((outcome) => researchOutcomeBaseRate(ctx, outcome, allLabels))
+    ctx.outcomes.map((outcome) =>
+      researchOutcomeBaseRate(ctx, outcome, allLabels, questionContext)
+    )
   );
 
   debugLog("researchAllOutcomes", "All outcome research complete", {
@@ -1402,7 +1501,8 @@ interface SynthesisResult {
 async function synthesizeDistribution(
   ctx: MultiOutcomeLayer1Context,
   outcomeResearch: OutcomeResearchResult[],
-  sharedFactors: SharedFactor[]
+  sharedFactors: SharedFactor[],
+  questionContext: string
 ): Promise<SynthesisResult> {
   const startTime = Date.now();
   debugLog("synthesizeDistribution", "Starting distribution synthesis", {
@@ -1416,7 +1516,7 @@ async function synthesizeDistribution(
     ctx.reasoningModel,
     MULTI_OUTCOME_SYNTHESIS_SYSTEM,
     multiOutcomeSynthesisUser(
-      ctx.statusQuo,
+      questionContext,
       outcomeResearch.map((r) => ({
         outcomeId: r.outcomeId,
         label: r.label,
@@ -1499,18 +1599,30 @@ export async function executeMultiOutcomeLayer1(
   });
 
   try {
+    const discoveredContext = await discoverCurrentStateFromResolution(
+      ctx.resolutionConditions,
+      ctx.webResearchModel
+    );
+
     // Step 1: Decompose the multi-outcome question
     ctx.onProgress?.("layer1_start", "Starting Layer 1: Multi-Outcome Decomposition");
-    const decomposition = await decomposeMultiOutcomeQuestion(ctx);
+    const decomposition = await decomposeMultiOutcomeQuestion(
+      ctx,
+      discoveredContext
+    );
 
     // Step 2: Research base rates for each outcome in parallel
-    const outcomeResearch = await researchAllOutcomes(ctx);
+    const outcomeResearch = await researchAllOutcomes(
+      ctx,
+      discoveredContext.currentStateSummary
+    );
 
     // Step 3: Synthesize into final distribution
     const synthesis = await synthesizeDistribution(
       ctx,
       outcomeResearch,
-      decomposition.sharedFactors
+      decomposition.sharedFactors,
+      discoveredContext.currentStateSummary
     );
 
     // Build output matching MultiOutcomeLayer1OutputSchema
@@ -1550,10 +1662,11 @@ export async function executeMultiOutcomeLayer1(
 
     const output: MultiOutcomeLayer1Output = {
       parsedQuestion: {
-        originalQuestion: ctx.statusQuo,
+        originalQuestion: discoveredContext.canonicalQuestion || ctx.resolutionConditions,
         clarifiedQuestion: decomposition.parsedQuestion.target,
         timeHorizon: decomposition.parsedQuestion.timeframe,
         resolutionCriteria: [decomposition.parsedQuestion.resolutionCriteria],
+        currentState: discoveredContext.currentStateSummary,
       },
       outcomeAnalysis,
       sharedFactors: decomposition.sharedFactors,

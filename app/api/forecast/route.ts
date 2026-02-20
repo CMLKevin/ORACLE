@@ -5,6 +5,13 @@ import { forecastInputSchema } from "@/lib/validations";
 import { ForecastStatus } from "@/lib/types";
 import { safeJsonParse } from "@/lib/utils";
 
+function deriveQuestionSummaryFromResolution(resolutionConditions: string): string {
+  const cleaned = resolutionConditions.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "Forecast question";
+  const firstSentence = cleaned.split(/(?<=[.?!])\s+/)[0] || cleaned;
+  return firstSentence.slice(0, 500);
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Parse request body
@@ -28,7 +35,6 @@ export async function POST(request: NextRequest) {
     }
 
     const {
-      statusQuo,
       resolutionConditions,
       webResearchModel,
       reasoningModel,
@@ -39,11 +45,12 @@ export async function POST(request: NextRequest) {
 
     // Determine if multi-outcome and validate
     const isMultiOutcome = questionType === "multi_outcome" && outcomes && outcomes.length > 0;
+    const questionSummary = deriveQuestionSummaryFromResolution(resolutionConditions);
 
     // Create forecast record in database
     const forecast = await db.forecast.create({
       data: {
-        statusQuo,
+        statusQuo: questionSummary,
         resolutionConditions,
         webResearchModel,
         reasoningModel,

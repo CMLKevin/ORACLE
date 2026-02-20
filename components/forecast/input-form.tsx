@@ -71,7 +71,6 @@ export function ForecastInputForm() {
   const form = useForm<ForecastInputSchema>({
     resolver: zodResolver(forecastInputSchema),
     defaultValues: {
-      statusQuo: "",
       resolutionConditions: "",
       webResearchModel: defaultWebModel || DEFAULT_WEB_RESEARCH_MODEL,
       reasoningModel: defaultReasonModel || DEFAULT_REASONING_MODEL,
@@ -90,7 +89,6 @@ export function ForecastInputForm() {
   } = form;
 
   // Watch form values
-  const statusQuo = watch("statusQuo");
   const resolutionConditions = watch("resolutionConditions");
   const webResearchModel = watch("webResearchModel");
   const reasoningModel = watch("reasoningModel");
@@ -186,11 +184,10 @@ export function ForecastInputForm() {
     [questionType, setValue]
   );
 
-  const statusQuoStatus = getCharacterCountStatus(statusQuo || "", 50, 5000);
   const resolutionStatus = getCharacterCountStatus(
     resolutionConditions || "",
-    20,
-    2000
+    80,
+    5000
   );
 
   // Mutation for creating forecast
@@ -244,52 +241,12 @@ export function ForecastInputForm() {
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Left Column - Input Fields */}
         <div className="space-y-6">
-          {/* Status Quo */}
+          {/* Question + Resolution Conditions */}
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
                 <CardTitle className="text-base font-medium">
-                  Current State of Affairs
-                </CardTitle>
-                <HelpCircle className="h-4 w-4 text-muted-foreground" />
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Textarea
-                {...register("statusQuo")}
-                placeholder="Describe the current situation relevant to your forecasting question. Include key facts, recent developments, and relevant context that will help inform the prediction.
-
-Example: 'As of December 2024, tensions between X and Y have escalated following... Recent diplomatic efforts have... The current military positioning shows...'"
-                className={cn(
-                  "min-h-[160px] sm:min-h-[180px] lg:min-h-[200px] resize-none transition-colors duration-200 leading-relaxed",
-                  errors.statusQuo && "border-destructive focus-visible:ring-destructive"
-                )}
-              />
-              <div className="flex items-center justify-between text-xs">
-                <span
-                  className={cn(
-                    "text-muted-foreground transition-colors duration-300",
-                    statusQuoStatus.status === "error" && "text-destructive font-medium",
-                    statusQuoStatus.status === "warning" && "text-amber-500"
-                  )}
-                >
-                  {statusQuoStatus.message}
-                </span>
-                {errors.statusQuo && (
-                  <span className="text-destructive font-medium animate-in fade-in duration-200">
-                    {errors.statusQuo.message}
-                  </span>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* Resolution Conditions */}
-          <Card>
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-base font-medium">
-                  Resolution Criteria
+                  Question + Resolution Criteria
                 </CardTitle>
                 <HelpCircle className="h-4 w-4 text-muted-foreground" />
               </div>
@@ -297,15 +254,23 @@ Example: 'As of December 2024, tensions between X and Y have escalated following
             <CardContent className="space-y-3">
               <Textarea
                 {...register("resolutionConditions")}
-                placeholder="Specify exactly how this forecast will resolve to YES or NO. Be precise about:
-- What constitutes a YES resolution
-- What constitutes a NO resolution
-- The timeframe for resolution
-- How edge cases will be handled
+                placeholder="Include the forecasting question and explicit resolution logic in one block.
 
-Example: 'This question resolves YES if, by December 31, 2025, [specific measurable outcome]. It resolves NO if [alternative outcome]. Resolution will be based on [authoritative source].'"
+Required:
+- The exact question being forecast
+- What constitutes each resolving outcome
+- The resolution deadline/time horizon
+- The authoritative source for resolution
+- Any edge-case handling rules
+
+Example:
+'Question: Will Country X and Country Y sign a bilateral ceasefire agreement by December 31, 2026?
+Resolves YES if an officially announced bilateral ceasefire agreement is signed by both governments by 23:59 UTC December 31, 2026.
+Resolves NO otherwise.
+Primary source: official government communiques and UN press releases.
+If only a unilateral pause is announced, this remains NO.'"
                 className={cn(
-                  "min-h-[130px] sm:min-h-[140px] lg:min-h-[150px] resize-none transition-colors duration-200 leading-relaxed",
+                  "min-h-[220px] sm:min-h-[240px] lg:min-h-[260px] resize-none transition-colors duration-200 leading-relaxed",
                   errors.resolutionConditions && "border-destructive focus-visible:ring-destructive"
                 )}
               />
@@ -327,6 +292,13 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
               </div>
             </CardContent>
           </Card>
+
+          <Alert>
+            <AlertDescription className="text-xs leading-relaxed">
+              Current-state context is now discovered automatically in Layer 1 from your question + criteria using web research.
+              You no longer need to manually provide a status-quo narrative.
+            </AlertDescription>
+          </Alert>
 
           {/* Question Type Selector */}
           <Card>
