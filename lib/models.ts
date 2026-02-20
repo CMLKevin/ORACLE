@@ -49,6 +49,42 @@ export const WEB_RESEARCH_MODELS: ModelConfig[] = [
 
 export const REASONING_MODELS: ModelConfig[] = [
   {
+    id: "anthropic/claude-sonnet-4.6",
+    name: "Claude Sonnet 4.6",
+    description:
+      "Anthropic's latest Sonnet-class model with frontier performance in coding, agents, and professional reasoning workflows.",
+    provider: "Anthropic",
+    type: "reasoning",
+    supportsSystemPrompt: true,
+    supportsReasoning: true,
+    estimatedLatency: "medium",
+    costTier: "high",
+  },
+  {
+    id: "anthropic/claude-opus-4.6",
+    name: "Claude Opus 4.6",
+    description:
+      "Anthropic's strongest model for long-running coding and multi-step professional tasks across large codebases and complex execution chains.",
+    provider: "Anthropic",
+    type: "reasoning",
+    supportsSystemPrompt: true,
+    supportsReasoning: true,
+    estimatedLatency: "slow",
+    costTier: "high",
+  },
+  {
+    id: "openai/gpt-5.2",
+    name: "OpenAI GPT-5.2",
+    description:
+      "Latest GPT-5 series frontier model with stronger adaptive reasoning, long-context reliability, and improved coding/tool-calling performance.",
+    provider: "OpenAI",
+    type: "reasoning",
+    supportsSystemPrompt: true,
+    supportsReasoning: true,
+    estimatedLatency: "medium",
+    costTier: "high",
+  },
+  {
     id: "anthropic/claude-opus-4.5",
     name: "Claude Opus 4.5",
     description: "Anthropic's most capable model. Excellent for nuanced reasoning. Recommended default.",
@@ -73,18 +109,32 @@ export const REASONING_MODELS: ModelConfig[] = [
   {
     id: "google/gemini-3-pro-preview",
     name: "Google Gemini 3 Pro Preview",
-    description: "Google's latest reasoning model. Excellent for quantitative analysis.",
+    description:
+      "Google's flagship Gemini 3 reasoning model for high-precision multimodal analysis, agentic workflows, and 1M-token context tasks.",
     provider: "Google",
     type: "reasoning",
     supportsSystemPrompt: true,
     supportsReasoning: true,
-    estimatedLatency: "fast",
-    costTier: "medium",
+    estimatedLatency: "medium",
+    costTier: "high",
+  },
+  {
+    id: "google/gemini-3.1-pro-preview",
+    name: "Google Gemini 3.1 Pro Preview",
+    description:
+      "Gemini 3.1 Pro improves coding reliability, agentic execution stability, and token efficiency for complex long-horizon workflows.",
+    provider: "Google",
+    type: "reasoning",
+    supportsSystemPrompt: true,
+    supportsReasoning: true,
+    estimatedLatency: "medium",
+    costTier: "high",
   },
   {
     id: "google/gemini-3-flash-preview",
-    name: "Gemini 3 Flash",
-    description: "90% of Gemini 3 Pro capability at 4x lower cost. Great value for reasoning tasks.",
+    name: "Google Gemini 3 Flash Preview",
+    description:
+      "High-speed, high-value Gemini 3 reasoning model with strong agentic/coding performance and substantially lower latency than larger variants.",
     provider: "Google",
     type: "reasoning",
     supportsSystemPrompt: true,
