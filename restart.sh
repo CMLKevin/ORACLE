@@ -7,6 +7,7 @@ PORT="${PORT:-3000}"
 OPEN_BROWSER=true
 SKIP_INSTALL=false
 SKIP_DB=false
+CLEAN_NEXT=true
 
 if [ -t 1 ]; then
   C_RESET=$'\033[0m'
@@ -39,6 +40,7 @@ Usage: ./restart.sh [options]
   --no-open             Do not auto-open browser
   --skip-install        Skip dependency install check
   --skip-db             Skip Prisma generate/db push
+  --no-clean-next       Keep existing .next build cache
   -h, --help            Show this help
 EOF
 }
@@ -59,6 +61,10 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-db)
       SKIP_DB=true
+      shift
+      ;;
+    --no-clean-next)
+      CLEAN_NEXT=false
       shift
       ;;
     -h|--help)
@@ -135,7 +141,7 @@ print_panel() {
   printf "${C_GRAY}|${C_RESET} %-82s ${C_GRAY}|${C_RESET}\n" "Workspace : ${PROJECT_DIR}"
   printf "${C_GRAY}|${C_RESET} %-82s ${C_GRAY}|${C_RESET}\n" "Port      : ${PORT}"
   printf "${C_GRAY}|${C_RESET} %-82s ${C_GRAY}|${C_RESET}\n" "Node/NPM  : ${node_version} / ${npm_version}"
-  printf "${C_GRAY}|${C_RESET} %-82s ${C_GRAY}|${C_RESET}\n" "Flags     : open-browser=${OPEN_BROWSER} skip-install=${SKIP_INSTALL} skip-db=${SKIP_DB}"
+  printf "${C_GRAY}|${C_RESET} %-82s ${C_GRAY}|${C_RESET}\n" "Flags     : open-browser=${OPEN_BROWSER} skip-install=${SKIP_INSTALL} skip-db=${SKIP_DB} clean-next=${CLEAN_NEXT}"
   echo "${C_GRAY}+------------------------------------------------------------------------------------+${C_RESET}"
 }
 
@@ -168,8 +174,31 @@ kill_existing_server() {
   if [ -n "$still_running" ]; then
     echo "$still_running" | xargs kill -9 2>/dev/null || true
     sleep 1
+    still_running="$(lsof -ti "tcp:${PORT}" 2>/dev/null || true)"
+    if [ -n "$still_running" ]; then
+      echo "${C_RED}[ERR]${C_RESET} ${C_MAGENTA}[NET]${C_RESET} Unable to free port ${PORT} (PID(s): ${still_running})"
+      echo "${C_YELLOW}      Stop those processes manually, then rerun restart.sh.${C_RESET}"
+      exit 1
+    fi
   fi
   echo "${C_GREEN}[ OK ]${C_RESET} ${C_MAGENTA}[NET]${C_RESET} Port ${PORT} is clear"
+}
+
+warm_open_browser() {
+  local url="$1"
+  if [ "$OPEN_BROWSER" != true ]; then
+    return 0
+  fi
+
+  (
+    for _ in $(seq 1 90); do
+      if curl -fsS "$url" >/dev/null 2>&1; then
+        open_url "$url"
+        exit 0
+      fi
+      sleep 1
+    done
+  ) &
 }
 
 main() {
@@ -180,11 +209,11 @@ main() {
   print_panel
   echo
 
-  echo "${C_CYAN}${C_BOLD}[1/5] Neutralizing old server process${C_RESET}"
+  echo "${C_CYAN}${C_BOLD}[1/6] Neutralizing old server process${C_RESET}"
   kill_existing_server
   echo
 
-  echo "${C_CYAN}${C_BOLD}[2/5] Verifying environment wiring${C_RESET}"
+  echo "${C_CYAN}${C_BOLD}[2/6] Verifying environment wiring${C_RESET}"
   if [ ! -f ".env.local" ]; then
     if [ -f ".env.example" ]; then
       echo "${C_RED}[ERR]${C_RESET} Missing .env.local"
@@ -197,7 +226,7 @@ main() {
   echo "${C_GREEN}[ OK ]${C_RESET} ${C_MAGENTA}[ENV]${C_RESET} .env.local present"
   echo
 
-  echo "${C_CYAN}${C_BOLD}[3/5] Dependency integrity${C_RESET}"
+  echo "${C_CYAN}${C_BOLD}[3/6] Dependency integrity${C_RESET}"
   if [ "$SKIP_INSTALL" = true ]; then
     echo "${C_YELLOW}[SKP]${C_RESET} ${C_MAGENTA}[NPM]${C_RESET} Skipping dependency check by flag"
   elif [ ! -d "node_modules" ]; then
@@ -207,7 +236,19 @@ main() {
   fi
   echo
 
-  echo "${C_CYAN}${C_BOLD}[4/5] Prisma + database sync${C_RESET}"
+  echo "${C_CYAN}${C_BOLD}[4/6] Next.js artifact hygiene${C_RESET}"
+  if [ "$CLEAN_NEXT" = true ]; then
+    if [ -d ".next" ]; then
+      spinner_run "Clearing stale .next artifacts" rm -rf .next
+    else
+      echo "${C_GREEN}[ OK ]${C_RESET} ${C_MAGENTA}[NXT]${C_RESET} No stale .next artifacts found"
+    fi
+  else
+    echo "${C_YELLOW}[SKP]${C_RESET} ${C_MAGENTA}[NXT]${C_RESET} Keeping .next cache by flag"
+  fi
+  echo
+
+  echo "${C_CYAN}${C_BOLD}[5/6] Prisma + database sync${C_RESET}"
   if [ "$SKIP_DB" = true ]; then
     echo "${C_YELLOW}[SKP]${C_RESET} ${C_MAGENTA}[DB ]${C_RESET} Skipping Prisma steps by flag"
   else
@@ -216,18 +257,16 @@ main() {
   fi
   echo
 
-  echo "${C_CYAN}${C_BOLD}[5/5] Launching live development stack${C_RESET}"
+  echo "${C_CYAN}${C_BOLD}[6/6] Launching live development stack${C_RESET}"
   echo "${C_GREEN}[GO ]${C_RESET} ${C_MAGENTA}[WEB]${C_RESET} http://localhost:${PORT}"
   echo "${C_DIM}--------------------------------------------------------------------------------------${C_RESET}"
   echo "${C_DIM}Tip: export DEBUG=true for full layer traces with ASCII incident cards.${C_RESET}"
   echo "${C_DIM}--------------------------------------------------------------------------------------${C_RESET}"
   echo
 
-  if [ "$OPEN_BROWSER" = true ]; then
-    (sleep 2 && open_url "http://localhost:${PORT}") &
-  fi
+  warm_open_browser "http://localhost:${PORT}"
 
-  PORT="$PORT" npm run dev
+  npx next dev --port "$PORT"
 }
 
 main "$@"
