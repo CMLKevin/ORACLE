@@ -3,6 +3,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 import Link from "next/link";
+import { useEffect, useMemo, useState, type ComponentType } from "react";
 import {
   Loader2,
   AlertCircle,
@@ -18,6 +19,9 @@ import {
   RotateCcw,
   ChevronDown,
   RefreshCw,
+  SlidersHorizontal,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -32,6 +36,8 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -206,6 +212,8 @@ export default function ForecastPage() {
   const id = params.id as string;
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [showRawJson, setShowRawJson] = useState(false);
 
   const {
     data: response,
@@ -222,7 +230,8 @@ export default function ForecastPage() {
       return res.json();
     },
     refetchInterval: (query) => {
-      // Poll every 3 seconds if forecast is running
+      // Poll every 3 seconds if forecast is running and auto-refresh is enabled.
+      if (!autoRefresh) return false;
       const data = query.state.data;
       if (data?.data?.status === "RUNNING") {
         return 3000;
@@ -308,6 +317,142 @@ export default function ForecastPage() {
   const forecast = response?.data;
   const retryOptions = retryData?.data?.retryOptions || [];
   const canRetry = retryData?.data?.canRetry ?? false;
+  const hasDecomposition = Boolean(
+    forecast?.decomposition &&
+      typeof forecast.decomposition === "object" &&
+      "parsedQuestion" in forecast.decomposition
+  );
+  const hasSwarmEstimates = Boolean(
+    forecast?.swarmEstimates &&
+      typeof forecast.swarmEstimates === "object" &&
+      "agents" in forecast.swarmEstimates
+  );
+  const hasDebateTranscript = Boolean(
+    forecast?.debateTranscript &&
+      typeof forecast.debateTranscript === "object" &&
+      "round1" in forecast.debateTranscript
+  );
+  const hasBlackSwans = Boolean(
+    forecast?.blackSwans &&
+      typeof forecast.blackSwans === "object" &&
+      "scenarios" in forecast.blackSwans
+  );
+  const hasCalibration = Boolean(
+    forecast?.calibration &&
+      typeof forecast.calibration === "object" &&
+      "finalDistribution" in forecast.calibration
+  );
+  const isMultiOutcome = forecast ? isMultiOutcomeForecast(forecast) : false;
+
+  const outcomes: OutcomeDefinition[] =
+    forecast && isMultiOutcome
+      ? safeParseOutcomes((forecast as unknown as Record<string, unknown>).outcomes)
+      : [];
+
+  const fallbackOutcomes: OutcomeDefinition[] =
+    forecast &&
+    isMultiOutcome &&
+    outcomes.length === 0 &&
+    forecast.finalDistribution &&
+    typeof forecast.finalDistribution === "object" &&
+    Array.isArray((forecast.finalDistribution as Record<string, unknown>).distribution)
+      ? ((
+          forecast.finalDistribution as { distribution: Array<{ outcomeId?: string }> }
+        ).distribution
+          .filter((d) => typeof d.outcomeId === "string")
+          .map((d, index) => ({
+            id: d.outcomeId as string,
+            label: d.outcomeId as string,
+            isOther: (d.outcomeId as string).toLowerCase() === "other",
+            order: index,
+          })))
+      : [];
+
+  const displayOutcomes = outcomes.length > 0 ? outcomes : fallbackOutcomes;
+
+  const hasMultiOutcomeDebate =
+    isMultiOutcome &&
+    Boolean(
+      forecast?.debateTranscript &&
+        typeof forecast.debateTranscript === "object" &&
+        "pairwiseComparisons" in forecast.debateTranscript
+    );
+
+  const hasMultiOutcomeBlackSwans =
+    isMultiOutcome &&
+    Boolean(
+      forecast?.blackSwans &&
+        typeof forecast.blackSwans === "object" &&
+        "outcomeCorrelations" in forecast.blackSwans
+    );
+
+  const hasMultiOutcomeCalibration =
+    isMultiOutcome && isMultiOutcomeCalibrationOutput(forecast?.calibration);
+
+  const subQuestions =
+    forecast && hasDecomposition
+      ? (forecast.decomposition as { subQuestions: { id: string; question: string }[] }).subQuestions
+      : [];
+
+  const baseRate =
+    forecast && hasDecomposition
+      ? ((forecast.decomposition as { synthesizedBaseRate?: { estimate?: number } })?.synthesizedBaseRate?.estimate ?? 0)
+      : 0;
+
+  const defaultTab = hasCalibration
+    ? "calibration"
+    : isMultiOutcome
+      ? hasMultiOutcomeBlackSwans
+        ? "outcome-transfers"
+        : hasMultiOutcomeDebate
+          ? "pairwise-debate"
+          : hasDecomposition
+            ? "decomposition"
+            : "input"
+      : hasBlackSwans
+        ? "blackswan"
+        : hasDebateTranscript
+          ? "debate"
+          : hasSwarmEstimates
+            ? "swarm"
+            : hasDecomposition
+            ? "decomposition"
+            : "input";
+
+  const availableTabs = useMemo(() => {
+    const tabs = new Set<string>(["input"]);
+    if (hasDecomposition) tabs.add("decomposition");
+    if (hasSwarmEstimates) tabs.add("swarm");
+    if (hasDebateTranscript && !isMultiOutcome) tabs.add("debate");
+    if (hasMultiOutcomeDebate && isMultiOutcome) tabs.add("pairwise-debate");
+    if (hasBlackSwans && !isMultiOutcome) tabs.add("blackswan");
+    if (hasMultiOutcomeBlackSwans && isMultiOutcome) tabs.add("outcome-transfers");
+    if (hasCalibration) tabs.add("calibration");
+    return tabs;
+  }, [
+    hasCalibration,
+    hasDecomposition,
+    hasSwarmEstimates,
+    hasDebateTranscript,
+    hasMultiOutcomeDebate,
+    hasBlackSwans,
+    hasMultiOutcomeBlackSwans,
+    isMultiOutcome,
+  ]);
+
+  const [activeTab, setActiveTab] = useState(defaultTab);
+
+  useEffect(() => {
+    if (!availableTabs.has(activeTab)) {
+      setActiveTab(defaultTab);
+      return;
+    }
+
+    // If pipeline completed while user stayed on Input, push to best available analysis tab.
+    if (forecast?.status === "COMPLETED" && activeTab === "input" && defaultTab !== "input") {
+      setActiveTab(defaultTab);
+    }
+  }, [activeTab, availableTabs, defaultTab, forecast?.status]);
 
   if (isLoading) {
     return (
@@ -339,146 +484,111 @@ export default function ForecastPage() {
     );
   }
 
-  // Check if decomposition data exists
-  const hasDecomposition = Boolean(
-    forecast.decomposition &&
-    typeof forecast.decomposition === "object" &&
-    "parsedQuestion" in forecast.decomposition
-  );
-
-  // Check if swarm estimates exist
-  const hasSwarmEstimates = Boolean(
-    forecast.swarmEstimates &&
-    typeof forecast.swarmEstimates === "object" &&
-    "agents" in forecast.swarmEstimates
-  );
-
-  // Check if debate transcript exists
-  const hasDebateTranscript = Boolean(
-    forecast.debateTranscript &&
-    typeof forecast.debateTranscript === "object" &&
-    "round1" in forecast.debateTranscript
-  );
-
-  // Check if black swan data exists
-  const hasBlackSwans = Boolean(
-    forecast.blackSwans &&
-    typeof forecast.blackSwans === "object" &&
-    "scenarios" in forecast.blackSwans
-  );
-
-  // Check if calibration data exists
-  const hasCalibration = Boolean(
-    forecast.calibration &&
-    typeof forecast.calibration === "object" &&
-    "finalDistribution" in forecast.calibration
-  );
-
-  // Check if this is a multi-outcome forecast (using type guard)
-  const isMultiOutcome = isMultiOutcomeForecast(forecast);
-
-  // Parse outcomes for multi-outcome forecasts (using safe parser)
-  const outcomes: OutcomeDefinition[] = isMultiOutcome
-    ? safeParseOutcomes((forecast as unknown as Record<string, unknown>).outcomes)
-    : [];
-
-  const fallbackOutcomes: OutcomeDefinition[] =
-    isMultiOutcome &&
-    outcomes.length === 0 &&
-    forecast.finalDistribution &&
-    typeof forecast.finalDistribution === "object" &&
-    Array.isArray((forecast.finalDistribution as Record<string, unknown>).distribution)
-      ? ((forecast.finalDistribution as { distribution: Array<{ outcomeId?: string }> }).distribution
-          .filter((d) => typeof d.outcomeId === "string")
-          .map((d, index) => ({
-            id: d.outcomeId as string,
-            label: d.outcomeId as string,
-            isOther: (d.outcomeId as string).toLowerCase() === "other",
-            order: index,
-          })))
-      : [];
-
-  const displayOutcomes = outcomes.length > 0 ? outcomes : fallbackOutcomes;
-
-  // Check for multi-outcome specific layer data
-  const hasMultiOutcomeDebate = isMultiOutcome && Boolean(
-    forecast.debateTranscript &&
-    typeof forecast.debateTranscript === "object" &&
-    "pairwiseComparisons" in forecast.debateTranscript
-  );
-
-  const hasMultiOutcomeBlackSwans = isMultiOutcome && Boolean(
-    forecast.blackSwans &&
-    typeof forecast.blackSwans === "object" &&
-    "outcomeCorrelations" in forecast.blackSwans
-  );
-
-  const hasMultiOutcomeCalibration = isMultiOutcome && isMultiOutcomeCalibrationOutput(forecast.calibration);
-
-  // Get sub-questions for swarm view
-  const subQuestions = hasDecomposition
-    ? (forecast.decomposition as { subQuestions: { id: string; question: string }[] }).subQuestions
-    : [];
-
-  // Get base rate from decomposition (safely handle undefined)
-  const baseRate = hasDecomposition
-    ? ((forecast.decomposition as { synthesizedBaseRate?: { estimate?: number } })?.synthesizedBaseRate?.estimate ?? 0)
-    : 0;
-
-  const defaultTab = hasCalibration
-    ? "calibration"
-    : isMultiOutcome
-      ? hasMultiOutcomeBlackSwans
-        ? "outcome-transfers"
-        : hasMultiOutcomeDebate
-          ? "pairwise-debate"
-          : hasDecomposition
-            ? "decomposition"
-            : "input"
-      : hasBlackSwans
-        ? "blackswan"
-        : hasDebateTranscript
-          ? "debate"
-          : hasSwarmEstimates
-            ? "swarm"
-            : hasDecomposition
-              ? "decomposition"
-              : "input";
-
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      {/* Header */}
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <Link
-            href="/"
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground mb-2 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 transition-colors"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back to Home
-          </Link>
-          <h1 className="text-2xl font-bold tracking-tight">
-            Forecast #{id.slice(0, 8)}
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Created {formatDate(forecast.createdAt)}
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          {forecast.status === "PENDING" && (
-            <Button
-              onClick={() => startForecast.mutate()}
-              disabled={startForecast.isPending}
+      <div className="mb-6 space-y-4">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div>
+            <Link
+              href="/"
+              className="mb-2 inline-flex items-center gap-1 rounded-sm text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
             >
-              {startForecast.isPending ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <Play className="mr-2 h-4 w-4" />
+              <ArrowLeft className="h-4 w-4" />
+              Back to Home
+            </Link>
+            <h1 className="font-display text-2xl font-semibold tracking-tight">
+              Forecast #{id.slice(0, 8)}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              Created {formatDate(forecast.createdAt)}
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className="text-[10px] uppercase tracking-wide">
+                {isMultiOutcome ? "Multi-Outcome" : "Binary"}
+              </Badge>
+              <Badge variant="secondary" className="text-[10px] uppercase tracking-wide">
+                {getTotalLayers(forecast.enableBlackSwan)} Displayed Layers
+              </Badge>
+              {!forecast.enableBlackSwan && (
+                <Badge variant="warning" className="text-[10px] uppercase tracking-wide">
+                  Black Swan Disabled
+                </Badge>
               )}
-              Start Forecast
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => refetch()}
+              disabled={isLoading}
+              className="gap-1.5"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", isLoading && "animate-spin")} />
+              Refresh
             </Button>
-          )}
-          <StatusBadge status={forecast.status} />
+            <div className="flex items-center gap-2 rounded-md border bg-muted/20 px-2 py-1.5">
+              <Switch
+                id="auto-refresh"
+                checked={autoRefresh}
+                onCheckedChange={setAutoRefresh}
+              />
+              <Label htmlFor="auto-refresh" className="text-xs text-muted-foreground">
+                Auto refresh
+              </Label>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => setShowRawJson((prev) => !prev)}
+            >
+              {showRawJson ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              Raw JSON
+            </Button>
+            {forecast.status === "PENDING" && (
+              <Button
+                onClick={() => startForecast.mutate()}
+                disabled={startForecast.isPending}
+              >
+                {startForecast.isPending ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Play className="mr-2 h-4 w-4" />
+                )}
+                Start Forecast
+              </Button>
+            )}
+            <StatusBadge status={forecast.status} />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <MetricTile
+            label="Pipeline Status"
+            value={forecast.status}
+            subValue={`Layer ${getDisplayLayer(forecast.currentLayer, forecast.enableBlackSwan)} / ${getTotalLayers(forecast.enableBlackSwan)}`}
+            icon={SlidersHorizontal}
+          />
+          <MetricTile
+            label="Research Model"
+            value={formatModelName(forecast.webResearchModel)}
+            subValue={forecast.webResearchModel}
+            icon={FileText}
+          />
+          <MetricTile
+            label="Reasoning Model"
+            value={formatModelName(forecast.reasoningModel)}
+            subValue={forecast.reasoningModel}
+            icon={Users}
+          />
+          <MetricTile
+            label="Token Usage"
+            value={forecast.totalTokensUsed > 0 ? forecast.totalTokensUsed.toLocaleString() : "Pending"}
+            subValue={forecast.totalTokensUsed > 0 ? "Total tokens consumed" : "No token usage yet"}
+            icon={TrendingUp}
+          />
         </div>
       </div>
 
@@ -784,7 +894,7 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
           )}
 
           {/* Tabs for different views */}
-          <Tabs defaultValue={defaultTab}>
+          <Tabs value={activeTab} onValueChange={setActiveTab}>
             <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 pb-2">
             <TabsList className="inline-flex w-max sm:w-auto">
               <TabsTrigger value="input">Input</TabsTrigger>
@@ -959,6 +1069,37 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
             )}
           </Tabs>
 
+          {showRawJson && (
+            <Card className="border-dashed">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-medium">Raw Forecast Payload</CardTitle>
+                <CardDescription>
+                  Debug snapshot for collaborator-level inspection.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <pre className="max-h-[400px] overflow-auto rounded-md bg-muted p-3 text-[11px] leading-relaxed">
+                  {JSON.stringify(
+                    {
+                      id: forecast.id,
+                      status: forecast.status,
+                      currentLayer: forecast.currentLayer,
+                      questionType: forecast.questionType,
+                      decomposition: forecast.decomposition,
+                      swarmEstimates: forecast.swarmEstimates,
+                      debateTranscript: forecast.debateTranscript,
+                      blackSwans: forecast.blackSwans,
+                      calibration: forecast.calibration,
+                      finalDistribution: forecast.finalDistribution,
+                    },
+                    null,
+                    2
+                  )}
+                </pre>
+              </CardContent>
+            </Card>
+          )}
+
           {/* Pending/Running Placeholder */}
           {forecast.status === "PENDING" && (
             <Card>
@@ -1023,13 +1164,13 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Web Research Model</span>
                 <span className="font-medium truncate max-w-[180px]">
-                  {forecast.webResearchModel.split("/")[1]}
+                  {formatModelName(forecast.webResearchModel)}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Reasoning Model</span>
                 <span className="font-medium truncate max-w-[180px]">
-                  {forecast.reasoningModel.split("/")[1]}
+                  {formatModelName(forecast.reasoningModel)}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -1038,6 +1179,18 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
                   {forecast.enableBlackSwan ? "Enabled" : "Disabled"}
                 </Badge>
               </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Question Type</span>
+                <span className="font-medium">
+                  {isMultiOutcome ? "Multi-outcome" : "Binary"}
+                </span>
+              </div>
+              {isMultiOutcome && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Configured Outcomes</span>
+                  <span>{displayOutcomes.length || (forecast.outcomeCount ?? 0)}</span>
+                </div>
+              )}
               <Separator />
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Status</span>
@@ -1098,6 +1251,35 @@ Error: ${forecast.errorMessage || "Unknown error"}`}
           </Card>
         </div>
       </div>
+    </div>
+  );
+}
+
+function formatModelName(modelId: string): string {
+  if (!modelId) return "Unknown";
+  const segments = modelId.split("/");
+  return segments.length > 1 ? segments[1] : modelId;
+}
+
+function MetricTile({
+  label,
+  value,
+  subValue,
+  icon: Icon,
+}: {
+  label: string;
+  value: string;
+  subValue: string;
+  icon: ComponentType<{ className?: string }>;
+}) {
+  return (
+    <div className="rounded-lg border bg-muted/20 p-3">
+      <div className="flex items-center justify-between">
+        <p className="text-xs uppercase tracking-wide text-muted-foreground">{label}</p>
+        <Icon className="h-4 w-4 text-muted-foreground" />
+      </div>
+      <p className="mt-1 text-sm font-semibold">{value}</p>
+      <p className="mt-1 text-xs text-muted-foreground line-clamp-1">{subValue}</p>
     </div>
   );
 }

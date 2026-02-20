@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Save,
   RotateCcw,
@@ -102,6 +102,11 @@ export default function SettingsPage() {
       description: "All settings have been reset to defaults.",
     });
   };
+
+  // Keep editable field in sync with persisted key to prevent accidental clearing.
+  useEffect(() => {
+    setTestApiKey(customApiKey || "");
+  }, [customApiKey]);
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">

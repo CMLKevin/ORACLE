@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Search, Filter, ArrowUpDown, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -58,9 +58,21 @@ export function HistoryFilters({
 
   const handleSearchChange = (value: string) => {
     setSearchInput(value);
-    // Debounce the actual filter update
-    onFiltersChange({ ...filters, search: value });
   };
+
+  useEffect(() => {
+    const timeout = setTimeout(() => {
+      if (searchInput !== filters.search) {
+        onFiltersChange({ ...filters, search: searchInput });
+      }
+    }, 220);
+
+    return () => clearTimeout(timeout);
+  }, [searchInput, filters, onFiltersChange]);
+
+  useEffect(() => {
+    setSearchInput(filters.search);
+  }, [filters.search]);
 
   const handleStatusChange = (status: ForecastStatus | "all") => {
     onFiltersChange({ ...filters, status });

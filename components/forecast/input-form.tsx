@@ -26,6 +26,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Separator } from "@/components/ui/separator";
@@ -49,6 +50,7 @@ import {
   DEFAULT_REASONING_MODEL,
   estimateTotalForecastTime,
   estimateTokenUsage,
+  getModelById,
 } from "@/lib/models";
 import { useSettingsStore } from "@/lib/store";
 import type { QuestionType } from "@/lib/oracle/types";
@@ -133,8 +135,11 @@ export function ForecastInputForm() {
     (newType: QuestionType) => {
       setValue("questionType", newType);
       if (newType === "multi_outcome") {
-        // Set outcomes to current multi-outcome state
-        setValue("outcomes", multiOutcomes);
+        // Ensure a valid editable outcome set exists.
+        const seedOutcomes =
+          multiOutcomes.length >= 2 ? multiOutcomes : createInitialMultiOutcomes();
+        setMultiOutcomes(seedOutcomes);
+        setValue("outcomes", seedOutcomes);
       } else {
         // Clear outcomes for binary
         setValue("outcomes", undefined);
@@ -155,9 +160,27 @@ export function ForecastInputForm() {
       const errors: string[] = [];
       const nonOtherOutcomes = newOutcomes.filter((o) => !o.isOther);
       const emptyLabels = nonOtherOutcomes.filter((o) => !o.label.trim());
+      const otherCount = newOutcomes.filter((o) => o.isOther).length;
+
       if (emptyLabels.length > 0) {
         errors.push(`${emptyLabels.length} outcome(s) missing labels`);
       }
+      if (otherCount !== 1) {
+        errors.push('Exactly one "Other" outcome is required');
+      }
+
+      const trimmedLabels = nonOtherOutcomes
+        .map((o) => o.label.trim().toLowerCase())
+        .filter(Boolean);
+      if (new Set(trimmedLabels).size !== trimmedLabels.length) {
+        errors.push("Outcome labels must be unique");
+      }
+
+      const ids = newOutcomes.map((o) => o.id);
+      if (new Set(ids).size !== ids.length) {
+        errors.push("Outcome IDs must be unique");
+      }
+
       setOutcomeErrors(errors);
     },
     [questionType, setValue]
@@ -213,6 +236,8 @@ export function ForecastInputForm() {
     reasoningModel
   );
   const tokenEstimate = estimateTokenUsage();
+  const selectedWebModel = getModelById(webResearchModel);
+  const selectedReasonModel = getModelById(reasoningModel);
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
@@ -381,13 +406,18 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
         </div>
 
         {/* Right Column - Model Selection & Submit */}
-        <div className="space-y-6">
+        <div className="space-y-6 lg:sticky lg:top-20 lg:self-start">
           {/* Model Configuration */}
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base font-medium">
-                Model Configuration
-              </CardTitle>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="text-base font-medium">
+                  Model Configuration
+                </CardTitle>
+                <Badge variant="outline" className="text-[10px] uppercase tracking-wide">
+                  Operator Controls
+                </Badge>
+              </div>
             </CardHeader>
             <CardContent className="space-y-4">
               <ModelSelector
@@ -407,6 +437,44 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
                 value={reasoningModel}
                 onValueChange={(value) => setValue("reasoningModel", value)}
               />
+
+              <Separator />
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="rounded-md border bg-muted/20 p-3 text-sm">
+                  <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                    Web Research Profile
+                  </p>
+                  <p className="mt-1 font-medium">{selectedWebModel?.provider || "Unknown"}</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <Badge variant="secondary" className="text-[10px]">
+                      Latency: {selectedWebModel?.estimatedLatency || "n/a"}
+                    </Badge>
+                    <Badge variant="secondary" className="text-[10px]">
+                      Cost: {selectedWebModel?.costTier || "n/a"}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="rounded-md border bg-muted/20 p-3 text-sm">
+                  <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                    Reasoning Profile
+                  </p>
+                  <p className="mt-1 font-medium">{selectedReasonModel?.provider || "Unknown"}</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <Badge variant="secondary" className="text-[10px]">
+                      Latency: {selectedReasonModel?.estimatedLatency || "n/a"}
+                    </Badge>
+                    <Badge variant="secondary" className="text-[10px]">
+                      Cost: {selectedReasonModel?.costTier || "n/a"}
+                    </Badge>
+                    {selectedReasonModel?.supportsReasoning && (
+                      <Badge variant="info" className="text-[10px]">
+                        Reasoning Native
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+              </div>
 
               <Separator />
 
@@ -447,7 +515,7 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
                 className="w-full justify-between"
                 onClick={() => setShowAdvanced(!showAdvanced)}
               >
-                Advanced Settings
+                Execution Notes
                 {showAdvanced ? (
                   <ChevronUp className="h-4 w-4" />
                 ) : (
@@ -457,14 +525,12 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
 
               {showAdvanced && (
                 <div className="rounded-md border bg-muted/30 p-3 text-sm text-muted-foreground">
-                  <p>
-                    Additional settings coming in future versions:
-                  </p>
-                  <ul className="mt-2 list-disc list-inside space-y-1">
-                    <li>Custom temperature settings</li>
-                    <li>Number of estimation agents</li>
-                    <li>Debate rounds configuration</li>
-                    <li>Calibration parameters</li>
+                  <p className="text-foreground font-medium">Current execution assumptions</p>
+                  <ul className="mt-2 list-disc list-inside space-y-1 text-xs leading-relaxed">
+                    <li>Layer 1 to Layer 5 run sequentially with persisted artifacts per layer.</li>
+                    <li>Retry controls are available in forecast detail for failed runs.</li>
+                    <li>Model defaults are inherited from settings unless overridden above.</li>
+                    <li>Question type controls binary vs multi-outcome pipeline semantics.</li>
                   </ul>
                 </div>
               )}
@@ -503,9 +569,9 @@ Example: 'This question resolves YES if, by December 31, 2025, [specific measura
               <Alert>
                 <AlertDescription className="text-xs">
                   {enableBlackSwan ? (
-                    <>The forecast will run through 5 processing layers: Decomposition, Estimation Swarm, Adversarial Debate, Black Swan Detection, and Calibration Synthesis.</>
+                    <>This run will execute all 5 layers with explicit tail-risk transfer handling in Layer 4 before final calibration.</>
                   ) : (
-                    <>The forecast will run through 4 processing layers: Decomposition, Estimation Swarm, Adversarial Debate, and Calibration Synthesis.</>
+                    <>This run will skip Black Swan Detection and move directly from debate to calibration (4 displayed layers).</>
                   )}
                 </AlertDescription>
               </Alert>

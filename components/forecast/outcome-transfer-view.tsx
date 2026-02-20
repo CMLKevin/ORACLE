@@ -49,6 +49,29 @@ export function OutcomeTransferView({ blackSwanOutput, outcomes }: OutcomeTransf
     );
   }, [blackSwanOutput.outcomeCorrelations]);
 
+  const netTransferByOutcome = useMemo(() => {
+    const accumulator = new Map<string, number>();
+
+    allTransfers.forEach((transfer) => {
+      accumulator.set(
+        transfer.fromOutcome,
+        (accumulator.get(transfer.fromOutcome) || 0) - transfer.transferAmount
+      );
+      accumulator.set(
+        transfer.toOutcome,
+        (accumulator.get(transfer.toOutcome) || 0) + transfer.transferAmount
+      );
+    });
+
+    return Array.from(accumulator.entries())
+      .map(([outcomeId, netTransfer]) => ({
+        outcomeId,
+        label: outcomes.find((o) => o.id === outcomeId)?.label || outcomeId,
+        netTransfer,
+      }))
+      .sort((a, b) => b.netTransfer - a.netTransfer);
+  }, [allTransfers, outcomes]);
+
   return (
     <div className="space-y-6">
       {/* Probability Transfers */}
@@ -84,6 +107,28 @@ export function OutcomeTransferView({ blackSwanOutput, outcomes }: OutcomeTransf
           )}
         </CardContent>
       </Card>
+
+      {netTransferByOutcome.length > 0 && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base font-medium">Net Transfer Impact</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {netTransferByOutcome.map((item) => (
+              <div key={item.outcomeId} className="flex items-center justify-between rounded-md border bg-muted/20 p-2.5 text-sm">
+                <span>{item.label}</span>
+                <Badge
+                  variant={item.netTransfer >= 0 ? "default" : "secondary"}
+                  className={cn(item.netTransfer >= 0 ? "" : "border-rose-300 text-rose-700")}
+                >
+                  {item.netTransfer >= 0 ? "+" : ""}
+                  {(item.netTransfer * 100).toFixed(1)}%
+                </Badge>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Outcome Correlations */}
       <Card>

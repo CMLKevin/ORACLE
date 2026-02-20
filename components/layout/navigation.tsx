@@ -9,22 +9,26 @@ import { cn } from "@/lib/utils";
 const navItems = [
   {
     href: "/",
-    label: "New Forecast",
+    label: "Create",
+    hint: "New forecast setup",
     icon: Plus,
   },
   {
     href: "/history",
-    label: "History",
+    label: "Portfolio",
+    hint: "Forecast ledger",
     icon: History,
   },
   {
     href: "/guide",
     label: "Guide",
+    hint: "Usage patterns",
     icon: BookOpen,
   },
   {
     href: "/methodology",
-    label: "Methodology",
+    label: "Method",
+    hint: "Pipeline details",
     icon: FileText,
   },
 ];
@@ -33,7 +37,7 @@ export function Navigation() {
   const pathname = usePathname();
 
   return (
-    <nav className="flex items-center space-x-1">
+    <nav className="flex items-center gap-1">
       {navItems.map((item) => {
         const isActive =
           item.href === "/"
@@ -45,11 +49,12 @@ export function Navigation() {
           <Link
             key={item.href}
             href={item.href}
+            title={item.hint}
             className={cn(
-              "flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors",
+              "flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-medium transition-all",
               isActive
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                ? "border-primary/35 bg-primary/10 text-primary shadow-sm"
+                : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/70 hover:text-foreground"
             )}
           >
             <Icon className="h-4 w-4" />

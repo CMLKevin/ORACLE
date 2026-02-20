@@ -29,6 +29,19 @@ export function MultiOutcomeCalibrationView({
     [output.outcomeIntervals]
   );
 
+  const layerProgression = useMemo(() => {
+    return output.layerProgression.map((layer) => {
+      const top = [...layer.distribution.outcomes].sort((a, b) => b.probability - a.probability)[0];
+      return {
+        layer: layer.layer,
+        topOutcomeId: top?.outcomeId ?? "unknown",
+        topProbability: top?.probability ?? 0,
+        entropy: layer.distribution.entropyScore,
+        majorShift: layer.majorShift,
+      };
+    });
+  }, [output.layerProgression]);
+
   return (
     <div className="space-y-6">
       <Card>
@@ -109,6 +122,30 @@ export function MultiOutcomeCalibrationView({
           ))}
         </CardContent>
       </Card>
+
+      {layerProgression.length > 0 && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-sm font-medium">Layer Progression Trace</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {layerProgression.map((layer, index) => (
+              <div key={`${layer.layer}-${index}`} className="rounded-md border bg-muted/20 p-3">
+                <div className="flex items-center justify-between text-sm">
+                  <span className="font-medium">{layer.layer}</span>
+                  <Badge variant="outline">
+                    Leader: {getOutcomeLabel(layer.topOutcomeId, outcomes)} ({(layer.topProbability * 100).toFixed(1)}%)
+                  </Badge>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span>Entropy: {layer.entropy?.toFixed(3) ?? "n/a"} bits</span>
+                  {layer.majorShift ? <span>Shift: {layer.majorShift}</span> : null}
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader className="pb-3">

@@ -72,6 +72,18 @@ export function PairwiseDebateView({ debateOutput, outcomes }: PairwiseDebateVie
     return "bg-gray-50 text-gray-600";
   };
 
+  const synthesizedLeaders = useMemo(() => {
+    return [...debateOutput.synthesizedDistribution.outcomes]
+      .sort((a, b) => b.probability - a.probability)
+      .slice(0, 3)
+      .map((outcome) => ({
+        ...outcome,
+        label:
+          outcomes.find((candidate) => candidate.id === outcome.outcomeId)?.label ||
+          outcome.outcomeId,
+      }));
+  }, [debateOutput.synthesizedDistribution.outcomes, outcomes]);
+
   return (
     <div className="space-y-6">
       {/* Summary Card */}
@@ -85,6 +97,9 @@ export function PairwiseDebateView({ debateOutput, outcomes }: PairwiseDebateVie
             <div className="flex items-center gap-2">
               <Badge variant="outline" className="text-xs">
                 {debateOutput.pairwiseComparisons.length} comparisons
+              </Badge>
+              <Badge variant="secondary" className="text-xs uppercase tracking-wide">
+                {debateOutput.synthesisMethod}
               </Badge>
               <TooltipProvider>
                 <Tooltip>
@@ -160,6 +175,21 @@ export function PairwiseDebateView({ debateOutput, outcomes }: PairwiseDebateVie
               </table>
             </div>
           </div>
+
+          {synthesizedLeaders.length > 0 && (
+            <div className="mt-4 rounded-md border bg-muted/20 p-3">
+              <p className="mb-2 text-xs uppercase tracking-wide text-muted-foreground">
+                Synthesized Leaders
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {synthesizedLeaders.map((leader) => (
+                  <Badge key={leader.outcomeId} variant="outline">
+                    {leader.label}: {(leader.probability * 100).toFixed(1)}%
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Legend */}
           <div className="flex items-center gap-4 mt-3 text-xs text-muted-foreground">

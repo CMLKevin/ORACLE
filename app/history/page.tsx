@@ -53,6 +53,7 @@ interface ForecastListResponse {
     statusQuo: string;
     status: ForecastStatus;
     currentLayer: number;
+    totalLayers?: number;
     questionType?: "binary" | "multi_outcome";
     outcomeCount?: number;
     pointEstimate: number | null;
@@ -78,6 +79,7 @@ const DEFAULT_PAGE_SIZE = 10;
 export default function HistoryPage() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const [deletingForecastId, setDeletingForecastId] = useState<string | null>(null);
 
   // Filter state
   const [filters, setFilters] = useState<HistoryFiltersState>({
@@ -117,6 +119,9 @@ export default function HistoryPage() {
       }
       return res.json();
     },
+    onMutate: (id: string) => {
+      setDeletingForecastId(id);
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["forecasts"] });
       toast({
@@ -130,6 +135,9 @@ export default function HistoryPage() {
         description: error.message,
         variant: "destructive",
       });
+    },
+    onSettled: () => {
+      setDeletingForecastId(null);
     },
   });
 
@@ -160,6 +168,19 @@ export default function HistoryPage() {
     setCurrentPage(1);
   };
 
+  const statusCounts = useMemo(() => {
+    const initial = {
+      PENDING: 0,
+      RUNNING: 0,
+      COMPLETED: 0,
+      FAILED: 0,
+    };
+    allForecasts.forEach((forecast) => {
+      initial[forecast.status] += 1;
+    });
+    return initial;
+  }, [allForecasts]);
+
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
       {/* Page Header */}
@@ -185,13 +206,21 @@ export default function HistoryPage() {
 
       {/* Filters - Show when we have data */}
       {!isLoading && allForecasts.length > 0 && (
-        <HistoryFilters
-          filters={filters}
-          onFiltersChange={handleFiltersChange}
-          totalCount={allForecasts.length}
-          filteredCount={filteredForecasts.length}
-          className="mb-6"
-        />
+        <>
+          <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatusStat label="Running" value={statusCounts.RUNNING} tone="warning" />
+            <StatusStat label="Completed" value={statusCounts.COMPLETED} tone="success" />
+            <StatusStat label="Failed" value={statusCounts.FAILED} tone="destructive" />
+            <StatusStat label="Pending" value={statusCounts.PENDING} tone="secondary" />
+          </div>
+          <HistoryFilters
+            filters={filters}
+            onFiltersChange={handleFiltersChange}
+            totalCount={allForecasts.length}
+            filteredCount={filteredForecasts.length}
+            className="mb-6"
+          />
+        </>
       )}
 
       {/* Loading State */}
@@ -262,7 +291,7 @@ export default function HistoryPage() {
                 key={forecast.id}
                 forecast={forecast}
                 onDelete={() => deleteMutation.mutate(forecast.id)}
-                isDeleting={deleteMutation.isPending}
+                isDeleting={deletingForecastId === forecast.id}
               />
             ))}
           </AnimatedList>
@@ -296,6 +325,7 @@ function ForecastCard({
     statusQuo: string;
     status: ForecastStatus;
     currentLayer: number;
+    totalLayers?: number;
     questionType?: "binary" | "multi_outcome";
     outcomeCount?: number;
     pointEstimate: number | null;
@@ -325,6 +355,14 @@ function ForecastCard({
                   #{forecast.id.slice(0, 8)}
                 </Link>
                 <StatusBadge status={forecast.status} />
+                <Badge variant="outline" className="text-[10px] uppercase tracking-wide">
+                  {forecast.questionType === "multi_outcome" ? "Multi" : "Binary"}
+                </Badge>
+                {forecast.questionType === "multi_outcome" && forecast.outcomeCount ? (
+                  <Badge variant="secondary" className="text-[10px]">
+                    {forecast.outcomeCount} outcomes
+                  </Badge>
+                ) : null}
               </div>
               <p className="text-sm text-muted-foreground line-clamp-2">
                 {truncateText(forecast.statusQuo, 200)}
@@ -371,7 +409,9 @@ function ForecastCard({
             {forecast.status === "RUNNING" && (
               <div className="flex items-center gap-2 text-amber-500 shrink-0">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span className="text-sm">Layer {forecast.currentLayer}/5</span>
+                <span className="text-sm">
+                  Layer {forecast.currentLayer}/{forecast.totalLayers || 5}
+                </span>
               </div>
             )}
           </div>
@@ -427,6 +467,28 @@ function ForecastCard({
         </div>
       </div>
     </Card>
+  );
+}
+
+function StatusStat({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: number;
+  tone: "success" | "warning" | "destructive" | "secondary";
+}) {
+  return (
+    <div className="rounded-lg border bg-muted/20 p-3">
+      <p className="text-xs uppercase tracking-wide text-muted-foreground">{label}</p>
+      <div className="mt-1 flex items-center justify-between">
+        <p className="text-2xl font-semibold tabular-nums">{value}</p>
+        <Badge variant={tone} className="text-[10px] uppercase tracking-wide">
+          {label}
+        </Badge>
+      </div>
+    </div>
   );
 }
 

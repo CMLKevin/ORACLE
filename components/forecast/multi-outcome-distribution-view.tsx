@@ -26,7 +26,7 @@ const OUTCOME_COLORS = [
   { bg: "bg-blue-500", text: "text-blue-700", light: "bg-blue-100" },
   { bg: "bg-emerald-500", text: "text-emerald-700", light: "bg-emerald-100" },
   { bg: "bg-amber-500", text: "text-amber-700", light: "bg-amber-100" },
-  { bg: "bg-purple-500", text: "text-purple-700", light: "bg-purple-100" },
+  { bg: "bg-sky-500", text: "text-sky-700", light: "bg-sky-100" },
   { bg: "bg-rose-500", text: "text-rose-700", light: "bg-rose-100" },
   { bg: "bg-cyan-500", text: "text-cyan-700", light: "bg-cyan-100" },
   { bg: "bg-orange-500", text: "text-orange-700", light: "bg-orange-100" },
@@ -94,6 +94,12 @@ export function MultiOutcomeDistributionView({
     return { label: "High Uncertainty", color: "text-rose-600" };
   }, [distribution.entropyScore, outcomes.length]);
 
+  const totalProbability = useMemo(
+    () => sortedOutcomes.reduce((sum, o) => sum + o.probability, 0),
+    [sortedOutcomes]
+  );
+  const totalDeviation = Math.abs(totalProbability - 1);
+
   return (
     <Card>
       <CardHeader className="pb-3">
@@ -135,6 +141,9 @@ export function MultiOutcomeDistributionView({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <div className={cn("w-3 h-3 rounded-full", color.bg)} />
+                  <span className="w-5 text-xs font-medium tabular-nums text-muted-foreground">
+                    {index + 1}
+                  </span>
                   <span className="text-sm font-medium">
                     {outcome.label}
                     {outcome.isOther && (
@@ -197,10 +206,20 @@ export function MultiOutcomeDistributionView({
         <div className="pt-2 border-t">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>Total</span>
-            <span className="font-mono">
-              {(sortedOutcomes.reduce((sum, o) => sum + o.probability, 0) * 100).toFixed(1)}%
+            <span
+              className={cn(
+                "font-mono",
+                totalDeviation > 0.005 && "font-semibold text-amber-600"
+              )}
+            >
+              {(totalProbability * 100).toFixed(1)}%
             </span>
           </div>
+          {totalDeviation > 0.005 && (
+            <p className="mt-1 text-[11px] text-amber-600">
+              Distribution normalization drift detected; values may have rounding or synthesis variance.
+            </p>
+          )}
         </div>
       </CardContent>
     </Card>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { Plus, Trash2, GripVertical, AlertCircle } from "lucide-react";
+import { Plus, Trash2, ArrowUp, ArrowDown, AlertCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,7 +32,7 @@ interface OutcomeEditorProps {
  * - Auto-generates unique IDs from labels
  * - Mandatory "Other/None of above" outcome (auto-managed)
  * - Optional descriptions for each outcome
- * - Visual reordering (order preserved for display)
+ * - Explicit reordering controls (order preserved for display)
  */
 export function OutcomeEditor({
   outcomes,
@@ -103,6 +103,27 @@ export function OutcomeEditor({
     [outcomes, onChange]
   );
 
+  const handleMoveOutcome = useCallback(
+    (id: string, direction: "up" | "down") => {
+      const index = editableOutcomes.findIndex((o) => o.id === id);
+      if (index < 0) return;
+
+      const targetIndex = direction === "up" ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= editableOutcomes.length) return;
+
+      const reordered = [...editableOutcomes];
+      const [moved] = reordered.splice(index, 1);
+      reordered.splice(targetIndex, 0, moved);
+
+      const withOrder = reordered.map((outcome, idx) => ({
+        ...outcome,
+        order: idx,
+      }));
+      onChange([...withOrder, createOtherOutcome(withOrder.length)]);
+    },
+    [editableOutcomes, onChange]
+  );
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -142,11 +163,6 @@ export function OutcomeEditor({
           >
             <CardContent className="p-3">
               <div className="flex items-start gap-2">
-                {/* Grip handle */}
-                <div className="flex items-center pt-2 text-muted-foreground/40 cursor-grab">
-                  <GripVertical className="h-4 w-4" />
-                </div>
-
                 {/* Main content */}
                 <div className="flex-1 space-y-2">
                   {/* Label input */}
@@ -183,19 +199,44 @@ export function OutcomeEditor({
                 </div>
 
                 {/* Remove button */}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className={cn(
-                    "h-8 w-8 shrink-0",
-                    !canRemove && "opacity-30 cursor-not-allowed"
-                  )}
-                  onClick={() => handleRemoveOutcome(outcome.id)}
-                  disabled={!canRemove}
-                >
-                  <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
-                </Button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={() => handleMoveOutcome(outcome.id, "up")}
+                    disabled={index === 0}
+                    title="Move up"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={() => handleMoveOutcome(outcome.id, "down")}
+                    disabled={index === editableOutcomes.length - 1}
+                    title="Move down"
+                  >
+                    <ArrowDown className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className={cn(
+                      "h-8 w-8",
+                      !canRemove && "opacity-30 cursor-not-allowed"
+                    )}
+                    onClick={() => handleRemoveOutcome(outcome.id)}
+                    disabled={!canRemove}
+                    title="Remove outcome"
+                  >
+                    <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
+                  </Button>
+                </div>
               </div>
             </CardContent>
           </Card>
