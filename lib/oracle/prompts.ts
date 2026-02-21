@@ -267,7 +267,10 @@ Example output:
   ],
   "gaps": ["Could not find academic forecasts for this specific scenario"],
   "followUp": ["search for Fed governor speeches on rate path"]
-}`;
+}
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 // ============================================================
@@ -1076,7 +1079,10 @@ Focus on:
 - Events that were SURPRISING at the time, not just negative
 - Warning signs that were AVAILABLE but IGNORED
 - Expert contrarian views on risks others dismiss
-- Analogues that match the STRUCTURE of the forecast question, not just the topic`;
+- Analogues that match the STRUCTURE of the forecast question, not just the topic
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 /**
@@ -1667,7 +1673,10 @@ Respond with:
   "comparativeAdvantages": ["<why this outcome might outperform>"],
   "comparativeDisadvantages": ["<why this outcome might underperform>"],
   "keyUncertainties": ["<main sources of uncertainty>"]
-}`;
+}
+
+Return JSON only.
+${JSON_CRITICAL_INSTRUCTION}`;
 }
 
 // Multi-Outcome Distribution Synthesis

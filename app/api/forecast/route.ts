@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { forecastInputSchema } from "@/lib/validations";
 import { ForecastStatus } from "@/lib/types";
 import { safeJsonParse } from "@/lib/utils";
+import { recoverStaleRunningForecasts } from "@/lib/oracle/maintenance";
 
 function deriveQuestionSummaryFromResolution(resolutionConditions: string): string {
   const cleaned = resolutionConditions.replace(/\s+/g, " ").trim();
@@ -95,6 +96,8 @@ export async function POST(request: NextRequest) {
 
 export async function GET(request: NextRequest) {
   try {
+    await recoverStaleRunningForecasts();
+
     const { searchParams } = new URL(request.url);
     const rawLimit = Number.parseInt(searchParams.get("limit") || "10", 10);
     const rawOffset = Number.parseInt(searchParams.get("offset") || "0", 10);

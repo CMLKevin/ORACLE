@@ -1,4 +1,4 @@
-import { callReasoningModel, callWebResearchModel, extractJson } from "../openrouter";
+import { callReasoningModel, callWebResearchModel, extractJson, OpenRouterApiError } from "../openrouter";
 import {
   Layer4Context,
   Layer4Output,
@@ -24,6 +24,7 @@ import {
   Layer4Metadata,
   BlackSwanCategory,
   ResearchCategory,
+  SearchErrorKind,
   // Multi-outcome types
   MultiOutcomeLayer1Output,
   MultiOutcomeLayer3Output,
@@ -469,7 +470,10 @@ async function executeSingleSearch(
   try {
     const result = await callWebResearchModel(
       ctx.webResearchModel,
-      blackSwanSearchUser(search.query, search.category, questionBrief)
+      blackSwanSearchUser(search.query, search.category, questionBrief),
+      {
+        jsonRequiredFields: ["events", "expertAnalysis", "newScenarios"],
+      }
     );
 
     const parsed = extractJson<{
@@ -520,7 +524,41 @@ async function executeSingleSearch(
 
     return searchResult;
   } catch (error) {
-    debugError("executeSingleSearch", `Error in search ${search.id}`, error);
+    let errorKind: SearchErrorKind = "unknown";
+    let errorStatusCode: number | undefined;
+    let errorMessage = error instanceof Error ? error.message : "Unknown error";
+
+    if (error instanceof OpenRouterApiError) {
+      errorStatusCode = error.statusCode;
+      errorMessage = error.providerMessage || error.message;
+      if (error.statusCode === 429) {
+        errorKind = "rate_limit";
+      } else if (error.statusCode === 401 || error.statusCode === 403) {
+        errorKind = "auth";
+      } else if (error.statusCode === 402) {
+        errorKind = "quota";
+      } else if (error.statusCode === 404) {
+        errorKind = "model_unavailable";
+      } else if (error.statusCode === 400) {
+        errorKind = "configuration";
+      } else if (error.statusCode >= 500) {
+        errorKind = "provider";
+      } else {
+        errorKind = "provider";
+      }
+    } else if (
+      error instanceof Error &&
+      /(timeout|timed out|econnrefused|enotfound|abort|network)/i.test(error.message)
+    ) {
+      errorKind = "network";
+    }
+
+    debugError("executeSingleSearch", `Error in search ${search.id}`, {
+      error: errorMessage,
+      errorKind,
+      errorStatusCode,
+      stack: error instanceof Error ? error.stack : undefined,
+    });
     // Return empty result on failure - don't fail the whole batch
     return {
       searchId: search.id,
@@ -529,6 +567,9 @@ async function executeSingleSearch(
       events: [],
       expertAnalysis: [],
       newScenarios: [],
+      errorKind,
+      errorMessage,
+      errorStatusCode,
     };
   }
 }
@@ -555,10 +596,27 @@ async function executeSearchBatch(
   });
 
   const results = await Promise.allSettled(promises);
-
-  return results
+  const fulfilledResults = results
     .filter((r): r is PromiseFulfilledResult<BlackSwanSearchResult> => r.status === "fulfilled")
     .map(r => r.value);
+
+  const failedCount = fulfilledResults.filter((r) => Boolean(r.errorMessage)).length;
+  const failureKindCounts = fulfilledResults
+    .filter((r) => Boolean(r.errorMessage))
+    .reduce<Record<string, number>>((acc, result) => {
+      const key = result.errorKind || "unknown";
+      acc[key] = (acc[key] ?? 0) + 1;
+      return acc;
+    }, {});
+
+  debugLog("executeSearchBatch", `Batch ${batchNumber} execution complete`, {
+    searchCount: fulfilledResults.length,
+    failedCount,
+    failureKinds: failureKindCounts,
+    totalEvents: fulfilledResults.reduce((sum, r) => sum + r.events.length, 0),
+  });
+
+  return fulfilledResults;
 }
 
 // ============================================================
@@ -695,6 +753,8 @@ async function runResearchLoop(
 
   let pendingSearches = [...plan.searches];
   let round = 0;
+  let consecutiveAllFailedBatches = 0;
+  let consecutiveSystemicFailureBatches = 0;
 
   // Research loop with gap filling
   while (round < CONFIG.maxResearchRounds && pendingSearches.length > 0) {
@@ -710,6 +770,16 @@ async function runResearchLoop(
     pendingSearches = pendingSearches.slice(CONFIG.parallelBatchSize);
 
     const batchResults = await executeSearchBatch(ctx, batch, mainQuestion, round);
+    const batchFailedCount = batchResults.filter((r) => Boolean(r.errorMessage)).length;
+    const allBatchFailed = batchResults.length > 0 && batchFailedCount === batchResults.length;
+    const systemicFailureCount = batchResults.filter((r) =>
+      ["provider", "auth", "quota", "model_unavailable", "configuration"].includes(
+        r.errorKind || "unknown"
+      )
+    ).length;
+    const systemicFailureRatio = batchResults.length > 0
+      ? systemicFailureCount / batchResults.length
+      : 0;
 
     // Aggregate results
     for (const result of batchResults) {
@@ -726,7 +796,39 @@ async function runResearchLoop(
       totalEvents: allHistoricalEvents.length,
       totalExperts: allExpertAnalyses.length,
       newScenarios: newScenariosFromResearch.length,
+      batchFailedCount,
+      systemicFailureRatio,
     });
+
+    if (allBatchFailed && allHistoricalEvents.length === 0 && allExpertAnalyses.length === 0) {
+      consecutiveAllFailedBatches += 1;
+    } else {
+      consecutiveAllFailedBatches = 0;
+    }
+
+    if (allBatchFailed && systemicFailureRatio >= 0.8) {
+      consecutiveSystemicFailureBatches += 1;
+    } else {
+      consecutiveSystemicFailureBatches = 0;
+    }
+
+    if (
+      round >= 2 &&
+      allHistoricalEvents.length === 0 &&
+      allExpertAnalyses.length === 0 &&
+      (consecutiveAllFailedBatches >= 2 || consecutiveSystemicFailureBatches >= 2)
+    ) {
+      const lastErrors = batchResults
+        .map((r) => `${r.searchId}:${r.errorKind || "unknown"}:${r.errorMessage || "unknown"}`)
+        .join(" | ");
+      throw new Layer4Error(
+        `Systemic web research failure detected in Layer 4 after ${allSearchResults.length} searches. ` +
+        `No historical events or expert analyses were collected. Last errors: ${lastErrors}`,
+        "research_batch",
+        3,
+        true
+      );
+    }
 
     // Gap evaluation after minimum searches
     if (allSearchResults.length >= CONFIG.minSearchesBeforeEvaluation && pendingSearches.length === 0) {

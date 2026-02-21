@@ -29,6 +29,7 @@ interface CacheEntry<T> {
 export interface WebSearchCacheKey {
   query: string;
   maxResults?: number;
+  model?: string;
 }
 
 export interface LLMCacheKey {

@@ -105,12 +105,27 @@ export const SearchResultSchema = z.object({
   gaps: z.array(z.string()),
   followUp: z.array(z.string()),
   rawResponse: z.string().optional(),
+  errorKind: z
+    .enum([
+      "provider",
+      "rate_limit",
+      "auth",
+      "quota",
+      "network",
+      "model_unavailable",
+      "configuration",
+      "unknown",
+    ])
+    .optional(),
+  errorMessage: z.string().optional(),
+  errorStatusCode: z.number().optional(),
 });
 
 export type FindingType = z.infer<typeof FindingTypeSchema>;
 export type Relevance = z.infer<typeof RelevanceSchema>;
 export type Finding = z.infer<typeof FindingSchema>;
 export type SearchResult = z.infer<typeof SearchResultSchema>;
+export type SearchErrorKind = NonNullable<SearchResult["errorKind"]>;
 
 // ============================================================
 // Layer 1: Gap Evaluation Types
@@ -866,6 +881,20 @@ export const BlackSwanSearchResultSchema = z.object({
   events: z.array(HistoricalEventSchema),
   expertAnalysis: z.array(ExpertAnalysisSchema),
   newScenarios: z.array(z.string()),
+  errorKind: z
+    .enum([
+      "provider",
+      "rate_limit",
+      "auth",
+      "quota",
+      "network",
+      "model_unavailable",
+      "configuration",
+      "unknown",
+    ])
+    .optional(),
+  errorMessage: z.string().optional(),
+  errorStatusCode: z.number().optional(),
 });
 export type BlackSwanSearchResult = z.infer<typeof BlackSwanSearchResultSchema>;
 

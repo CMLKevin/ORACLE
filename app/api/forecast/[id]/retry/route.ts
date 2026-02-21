@@ -18,6 +18,7 @@ import {
 } from "@/lib/oracle/types";
 import { safeJsonParse } from "@/lib/utils";
 import { createScopedLogger } from "@/lib/oracle/terminal-ui";
+import { recoverStaleRunningForecasts } from "@/lib/oracle/maintenance";
 
 const API_DEBUG = process.env.DEBUG_API === "true" || process.env.DEBUG === "true";
 const retryRouteLogger = createScopedLogger({ scope: "API-RETRY", debug: API_DEBUG });
@@ -106,6 +107,7 @@ export async function POST(
   try {
     const { id } = params;
     retryRouteLogger.banner("POST", "FORECAST RETRY REQUEST RECEIVED", [`Forecast ID: ${id}`], "info");
+    await recoverStaleRunningForecasts({ forecastId: id });
     const body = await request.json().catch(() => ({}));
     const { resetToLayer } = body as { resetToLayer?: unknown };
 
@@ -397,6 +399,7 @@ export async function GET(
 ) {
   try {
     const { id } = params;
+    await recoverStaleRunningForecasts({ forecastId: id });
 
     const forecast = await db.forecast.findUnique({
       where: { id },

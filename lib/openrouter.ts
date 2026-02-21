@@ -1,5 +1,10 @@
 import { OpenRouterMessage, ModelCallResult, ModelType } from "./types";
-import { getModelTimeout, supportsReasoning } from "./models";
+import {
+  DEFAULT_REASONING_MODEL,
+  getModelTimeout,
+  supportsReasoning,
+  WEB_RESEARCH_MODELS,
+} from "./models";
 import { sleep } from "./utils";
 import {
   getCachedWebSearch,
@@ -24,6 +29,97 @@ import { createScopedLogger } from "./oracle/terminal-ui";
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const OPENROUTER_DEBUG = process.env.DEBUG_OPENROUTER === "true" || process.env.DEBUG === "true";
 const openRouterLogger = createScopedLogger({ scope: "OPENROUTER", debug: OPENROUTER_DEBUG });
+const WEB_MODEL_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_WEB_RESEARCH_FALLBACK_MODELS = [
+  "perplexity/sonar-pro-search",
+  "perplexity/sonar-deep-research",
+  "openai/o3-deep-research",
+];
+const DEFAULT_JSON_NORMALIZER_MODELS = [
+  DEFAULT_REASONING_MODEL,
+  "anthropic/claude-sonnet-4.6",
+  "openai/gpt-5.2",
+];
+const modelsWithoutNativeStructuredOutput = new Set<string>();
+const webResearchModelCooldowns = new Map<string, number>();
+
+interface OpenRouterErrorMetadata {
+  raw?: string;
+  provider_name?: string;
+  is_byok?: boolean;
+}
+
+interface OpenRouterErrorPayload {
+  message?: string;
+  code?: number;
+  metadata?: OpenRouterErrorMetadata;
+}
+
+interface OpenRouterApiResponse {
+  error?: OpenRouterErrorPayload;
+  choices?: Array<{
+    message?: {
+      content?: string;
+      reasoning?: string;
+    };
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
+  model?: string;
+}
+
+interface ProviderRawErrorShape {
+  error?: {
+    message?: string;
+    type?: string;
+    code?: number;
+  };
+}
+
+export class OpenRouterApiError extends Error {
+  statusCode: number;
+  providerName?: string;
+  providerMessage?: string;
+  providerRaw?: string;
+  errorCode?: number;
+  isStructuredOutputIncompatibility: boolean;
+
+  constructor(params: {
+    message: string;
+    statusCode: number;
+    providerName?: string;
+    providerMessage?: string;
+    providerRaw?: string;
+    errorCode?: number;
+    isStructuredOutputIncompatibility?: boolean;
+  }) {
+    super(params.message);
+    this.name = "OpenRouterApiError";
+    this.statusCode = params.statusCode;
+    this.providerName = params.providerName;
+    this.providerMessage = params.providerMessage;
+    this.providerRaw = params.providerRaw;
+    this.errorCode = params.errorCode;
+    this.isStructuredOutputIncompatibility = params.isStructuredOutputIncompatibility ?? false;
+  }
+}
+
+class WebResearchFormatError extends Error {
+  model: string;
+  requiredFields: string[];
+  responsePreview: string;
+
+  constructor(params: { model: string; requiredFields: string[]; responsePreview: string; message: string }) {
+    super(params.message);
+    this.name = "WebResearchFormatError";
+    this.model = params.model;
+    this.requiredFields = params.requiredFields;
+    this.responsePreview = params.responsePreview;
+  }
+}
 
 // ============================================================
 // Enhanced Retry Configuration
@@ -42,10 +138,47 @@ function getRetryDelayWithJitter(attempt: number): number {
   return exponentialDelay + jitter;
 }
 
+function safeJsonParse<T>(value: string): T | null {
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return null;
+  }
+}
+
+function parseProviderRawError(raw?: string): { rawMessage?: string; parsed?: ProviderRawErrorShape } {
+  if (!raw || typeof raw !== "string") {
+    return {};
+  }
+
+  const parsed = safeJsonParse<ProviderRawErrorShape>(raw);
+  if (!parsed) {
+    return { rawMessage: raw };
+  }
+
+  return {
+    parsed,
+    rawMessage: parsed.error?.message || raw,
+  };
+}
+
+function collapseErrorText(parts: Array<string | undefined>): string {
+  return parts
+    .map((p) => p?.trim())
+    .filter((p): p is string => Boolean(p && p.length > 0))
+    .join(" | ");
+}
+
 function isRetryableError(error: unknown, statusCode?: number): boolean {
   // Retryable status codes
   if (statusCode && [429, 500, 502, 503, 504].includes(statusCode)) {
     return true;
+  }
+
+  if (error instanceof OpenRouterApiError) {
+    if ([429, 500, 502, 503, 504].includes(error.statusCode)) {
+      return true;
+    }
   }
 
   // Retryable network errors
@@ -132,6 +265,233 @@ function isUnsupportedStructuredOutputError(message: string): boolean {
   );
 }
 
+function buildOpenRouterApiError(
+  statusCode: number,
+  responseBody: OpenRouterApiResponse | null,
+  responseText: string
+): OpenRouterApiError {
+  const baseMessage = responseBody?.error?.message || `API error: ${statusCode}`;
+  const metadata = responseBody?.error?.metadata;
+  const providerRaw = metadata?.raw;
+  const providerName = metadata?.provider_name;
+  const providerRawParsed = parseProviderRawError(providerRaw);
+  const providerMessage = providerRawParsed.rawMessage;
+  const combinedMessage = collapseErrorText([baseMessage, providerMessage, providerRaw]);
+
+  return new OpenRouterApiError({
+    message: combinedMessage || baseMessage,
+    statusCode,
+    providerName,
+    providerMessage,
+    providerRaw,
+    errorCode: responseBody?.error?.code,
+    isStructuredOutputIncompatibility: isUnsupportedStructuredOutputError(
+      collapseErrorText([baseMessage, providerMessage, providerRaw])
+    ),
+  });
+}
+
+function parseEnvModelList(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(",")
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+}
+
+function getJsonNormalizerModelCandidates(): string[] {
+  const configured = parseEnvModelList(process.env.ORACLE_JSON_NORMALIZER_MODELS);
+  const single = process.env.ORACLE_WEB_RESEARCH_STRUCTURER_MODEL
+    ? [process.env.ORACLE_WEB_RESEARCH_STRUCTURER_MODEL]
+    : [];
+  const ordered = [...configured, ...single, ...DEFAULT_JSON_NORMALIZER_MODELS];
+  const seen = new Set<string>();
+  return ordered.filter((m) => {
+    if (!m || seen.has(m)) return false;
+    seen.add(m);
+    return true;
+  });
+}
+
+function hasRequiredFields(
+  parsed: Record<string, unknown> | null,
+  requiredFields: string[]
+): parsed is Record<string, unknown> {
+  if (!parsed) return false;
+  if (requiredFields.length === 0) return true;
+  return requiredFields.every((field) => Object.prototype.hasOwnProperty.call(parsed, field));
+}
+
+function extractSchemaSnippet(prompt: string): string {
+  const anchor = "Respond with this exact JSON structure:";
+  const anchorIdx = prompt.indexOf(anchor);
+  if (anchorIdx === -1) return "";
+  const afterAnchor = prompt.slice(anchorIdx + anchor.length);
+  const startIdx = afterAnchor.indexOf("{");
+  if (startIdx === -1) return "";
+  let depth = 0;
+  let endIdx = -1;
+  for (let i = startIdx; i < afterAnchor.length; i++) {
+    const ch = afterAnchor[i];
+    if (ch === "{") depth++;
+    if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx === -1) return "";
+  return afterAnchor.slice(startIdx, endIdx + 1).trim();
+}
+
+async function normalizeWebResearchResultToJson(params: {
+  requestedModel: string;
+  sourceModel: string;
+  originalPrompt: string;
+  rawContent: string;
+  requiredFields: string[];
+}): Promise<ModelCallResult | null> {
+  const normalizerCandidates = getJsonNormalizerModelCandidates();
+  const schemaSnippet = extractSchemaSnippet(params.originalPrompt);
+  const trimmedRawContent =
+    params.rawContent.length > 16000 ? `${params.rawContent.slice(0, 16000)}\n...[truncated]` : params.rawContent;
+
+  const systemPrompt = [
+    "You are a strict JSON schema normalizer for downstream pipeline execution.",
+    "Your job is to convert a web-research narrative into exactly one valid JSON object.",
+    "Never output markdown, backticks, prose, analysis, or comments.",
+    "If data is missing, emit empty arrays or nulls while preserving required top-level fields.",
+  ].join(" ");
+
+  const userPrompt = [
+    `<required_top_level_fields>${JSON.stringify(params.requiredFields)}</required_top_level_fields>`,
+    schemaSnippet ? `<schema_hint>${schemaSnippet}</schema_hint>` : "",
+    `<original_task_prompt>\n${params.originalPrompt}\n</original_task_prompt>`,
+    `<web_model_response>\n${trimmedRawContent}\n</web_model_response>`,
+    "Return exactly one JSON object only.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  let lastError: unknown = null;
+
+  for (let idx = 0; idx < normalizerCandidates.length; idx++) {
+    const normalizerModel = normalizerCandidates[idx];
+    try {
+      if (idx > 0) {
+        openRouterLogger.warn("normalizeWebResearchResultToJson", "Trying fallback JSON normalizer model", {
+          requestedModel: params.requestedModel,
+          sourceModel: params.sourceModel,
+          previousFailure: lastError instanceof Error ? lastError.message : String(lastError),
+          fallbackModel: normalizerModel,
+          attempt: idx + 1,
+          totalCandidates: normalizerCandidates.length,
+        });
+      }
+
+      const normalized = await callReasoningModel(
+        normalizerModel,
+        systemPrompt,
+        userPrompt,
+        {
+          temperature: 0,
+          maxTokens: 6000,
+          reasoning: false,
+          outputMode: "json",
+          jsonRequiredFields: params.requiredFields,
+        }
+      );
+
+      const parsed = extractJson<Record<string, unknown>>(normalized.content, { silent: true });
+      if (!hasRequiredFields(parsed, params.requiredFields)) {
+        throw new WebResearchFormatError({
+          model: normalizerModel,
+          requiredFields: params.requiredFields,
+          responsePreview: normalized.content.slice(0, 400),
+          message:
+            params.requiredFields.length > 0
+              ? `JSON normalizer output missing required fields: ${params.requiredFields.join(", ")}`
+              : "JSON normalizer output is not parseable JSON",
+        });
+      }
+
+      return {
+        ...normalized,
+        content: JSON.stringify(parsed),
+      };
+    } catch (error) {
+      lastError = error;
+      openRouterLogger.error("normalizeWebResearchResultToJson", "JSON normalization attempt failed", {
+        requestedModel: params.requestedModel,
+        sourceModel: params.sourceModel,
+        normalizerModel,
+        attempt: idx + 1,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  return null;
+}
+
+function isModelInCooldown(modelId: string): boolean {
+  const cooldownUntil = webResearchModelCooldowns.get(modelId);
+  if (!cooldownUntil) return false;
+  if (Date.now() >= cooldownUntil) {
+    webResearchModelCooldowns.delete(modelId);
+    return false;
+  }
+  return true;
+}
+
+function markModelInCooldown(modelId: string): void {
+  webResearchModelCooldowns.set(modelId, Date.now() + WEB_MODEL_FAILURE_COOLDOWN_MS);
+}
+
+function clearModelCooldown(modelId: string): void {
+  webResearchModelCooldowns.delete(modelId);
+}
+
+function getWebResearchModelCandidates(primaryModel: string): string[] {
+  const envFallbacks = parseEnvModelList(process.env.ORACLE_WEB_RESEARCH_FALLBACK_MODELS);
+  const catalogFallbacks = WEB_RESEARCH_MODELS.map((m) => m.id);
+  const ordered = [
+    primaryModel,
+    ...envFallbacks,
+    ...DEFAULT_WEB_RESEARCH_FALLBACK_MODELS,
+    ...catalogFallbacks,
+  ];
+
+  const seen = new Set<string>();
+  const deduped = ordered.filter((m) => {
+    if (!m || seen.has(m)) return false;
+    seen.add(m);
+    return true;
+  });
+
+  const healthy = deduped.filter((m) => !isModelInCooldown(m));
+  const cooling = deduped.filter((m) => isModelInCooldown(m));
+
+  return healthy.length > 0 ? [...healthy, ...cooling] : deduped;
+}
+
+function shouldTryNextWebResearchModel(error: unknown): boolean {
+  if (error instanceof WebResearchFormatError) {
+    return true;
+  }
+
+  if (error instanceof OpenRouterApiError) {
+    if (
+      [400, 401, 402, 403, 404, 408, 409, 422, 429, 500, 502, 503, 504].includes(error.statusCode)
+    ) {
+      return true;
+    }
+  }
+  return isRetryableError(error);
+}
+
 export function buildMessages(
   modelType: ModelType,
   model: string,
@@ -168,6 +528,7 @@ export interface CallModelParams {
   priority?: number;
   outputMode?: OutputMode;
   jsonRequiredFields?: string[];
+  disableNativeStructuredOutput?: boolean;
 }
 
 export async function callModel(params: CallModelParams): Promise<ModelCallResult> {
@@ -179,13 +540,15 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
     reasoning = false,
     outputMode = "text",
     jsonRequiredFields = [],
+    disableNativeStructuredOutput: forceDisableNativeStructuredOutput = false,
   } = params;
 
   const config = getConfig();
   const oracleConfig = getOracleConfig();
   const timeout = getModelTimeout(model);
   const { maxRetries } = getRetryConfig();
-  let disableNativeStructuredOutput = false;
+  let disableNativeStructuredOutput =
+    forceDisableNativeStructuredOutput || modelsWithoutNativeStructuredOutput.has(model);
 
   // Check LLM cache for deterministic calls (temperature = 0)
   if (oracleConfig.enableLLMCache && temperature === 0 && messages.length >= 1) {
@@ -232,6 +595,9 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
         } else {
           requestBody.response_format = { type: "json_object" };
         }
+        if (process.env.ORACLE_DISABLE_RESPONSE_HEALING !== "true") {
+          requestBody.plugins = [{ id: "response-healing" }];
+        }
       }
 
       const controller = new AbortController();
@@ -251,26 +617,33 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
 
       clearTimeout(timeoutId);
       const latencyMs = Date.now() - startTime;
-      const body = await response.json();
+      const responseText = await response.text();
+      const body = safeJsonParse<OpenRouterApiResponse>(responseText);
 
       if (!response.ok) {
-        const errorMessage = body?.error?.message || `API error: ${response.status}`;
+        const apiError = buildOpenRouterApiError(response.status, body, responseText);
 
         if (
           outputMode === "json" &&
           !disableNativeStructuredOutput &&
-          isUnsupportedStructuredOutputError(errorMessage)
+          apiError.isStructuredOutputIncompatibility
         ) {
           disableNativeStructuredOutput = true;
+          modelsWithoutNativeStructuredOutput.add(model);
           openRouterLogger.warn(
             "callModel",
             "Model rejected structured output params; retrying with prompt-only JSON guardrails",
-            { model, status: response.status }
+            {
+              model,
+              status: response.status,
+              provider: apiError.providerName,
+              providerMessage: apiError.providerMessage,
+            }
           );
           continue;
         }
 
-        if (isRetryableError(null, response.status)) {
+        if (isRetryableError(apiError, response.status)) {
           const delay = getRetryDelayWithJitter(attempt);
           openRouterLogger.warn("callModel", "Retry scheduled after API status failure", {
             attempt: attempt + 1,
@@ -278,25 +651,27 @@ export async function callModel(params: CallModelParams): Promise<ModelCallResul
             delayMs: Math.round(delay),
             status: response.status,
             model,
+            provider: apiError.providerName,
+            providerMessage: apiError.providerMessage,
           });
           await sleep(delay);
           continue;
         }
-        throw new Error(errorMessage);
+        throw apiError;
       }
 
-      const choice = body.choices?.[0];
+      const choice = body?.choices?.[0];
       if (!choice?.message?.content) throw new Error("Invalid response format: missing message content");
 
       const result: ModelCallResult = {
         content: choice.message.content ?? "",
         reasoning: choice.message.reasoning ?? undefined,
         usage: {
-          promptTokens: body.usage?.prompt_tokens || 0,
-          completionTokens: body.usage?.completion_tokens || 0,
-          totalTokens: body.usage?.total_tokens || 0,
+          promptTokens: body?.usage?.prompt_tokens || 0,
+          completionTokens: body?.usage?.completion_tokens || 0,
+          totalTokens: body?.usage?.total_tokens || 0,
         },
-        model: body.model,
+        model: body?.model || model,
         latencyMs,
       };
 
@@ -349,34 +724,146 @@ export async function callWebResearchModel(
     jsonRequiredFields = [],
   } = options;
   const oracleConfig = getOracleConfig();
+  const cacheKey = { query: prompt, maxResults: 10, model };
 
   // Check web search cache
   if (oracleConfig.enableWebSearchCache) {
-    const cacheKey = { query: prompt, maxResults: 10 };
     const cached = getCachedWebSearch<ModelCallResult>(cacheKey);
     if (cached) {
       openRouterLogger.debug("callWebResearchModel", "Cache HIT for web search", {
         promptPreview: prompt.substring(0, 80),
         model,
       });
-      return cached;
+
+      if (outputMode !== "json") {
+        return cached;
+      }
+
+      const parsedCached = extractJson<Record<string, unknown>>(cached.content, { silent: true });
+      if (hasRequiredFields(parsedCached, jsonRequiredFields)) {
+        return {
+          ...cached,
+          content: JSON.stringify(parsedCached),
+        };
+      }
+
+      openRouterLogger.warn("callWebResearchModel", "Cached web response failed JSON schema check, normalizing", {
+        requestedModel: model,
+        cachedModel: cached.model,
+        requiredFields: jsonRequiredFields,
+      });
+
+      const normalizedCached = await normalizeWebResearchResultToJson({
+        requestedModel: model,
+        sourceModel: cached.model || model,
+        originalPrompt: prompt,
+        rawContent: cached.content,
+        requiredFields: jsonRequiredFields,
+      });
+
+      if (normalizedCached) {
+        if (oracleConfig.enableWebSearchCache) {
+          setCachedWebSearch(cacheKey, normalizedCached);
+        }
+        return normalizedCached;
+      }
+
+      openRouterLogger.warn("callWebResearchModel", "Cached response could not be normalized; fetching fresh result", {
+        requestedModel: model,
+      });
     }
   }
 
-  const messages = buildMessages("web_research", model, "", prompt, outputMode);
-  const result = await callModel({
-    model,
-    messages,
-    temperature,
-    maxTokens,
-    reasoning: false,
-    outputMode,
-    jsonRequiredFields,
-  });
+  const candidates = getWebResearchModelCandidates(model);
+  const disableNativeStructuredOutputForWeb =
+    process.env.ORACLE_ENABLE_NATIVE_JSON_FOR_WEB_RESEARCH !== "true";
+  let lastError: unknown = null;
+  let result: ModelCallResult | null = null;
+
+  for (let index = 0; index < candidates.length; index++) {
+    const candidate = candidates[index];
+    const messages = buildMessages("web_research", candidate, "", prompt, outputMode);
+
+    if (index > 0) {
+      openRouterLogger.warn("callWebResearchModel", "Trying fallback web research model", {
+        requestedModel: model,
+        fallbackModel: candidate,
+        attempt: index + 1,
+        totalCandidates: candidates.length,
+      });
+    }
+
+    try {
+      const candidateResult = await callModel({
+        model: candidate,
+        messages,
+        temperature,
+        maxTokens,
+        reasoning: false,
+        outputMode,
+        jsonRequiredFields,
+        disableNativeStructuredOutput: disableNativeStructuredOutputForWeb,
+      });
+
+      let effectiveResult = candidateResult;
+      if (outputMode === "json") {
+        const parsed = extractJson<Record<string, unknown>>(candidateResult.content, { silent: true });
+        if (hasRequiredFields(parsed, jsonRequiredFields)) {
+          effectiveResult = {
+            ...candidateResult,
+            content: JSON.stringify(parsed),
+          };
+        } else {
+          const normalized = await normalizeWebResearchResultToJson({
+            requestedModel: model,
+            sourceModel: candidate,
+            originalPrompt: prompt,
+            rawContent: candidateResult.content,
+            requiredFields: jsonRequiredFields,
+          });
+
+          if (!normalized) {
+            throw new WebResearchFormatError({
+              model: candidate,
+              requiredFields: jsonRequiredFields,
+              responsePreview: candidateResult.content.slice(0, 400),
+              message:
+                jsonRequiredFields.length > 0
+                  ? `Web research response missing required fields: ${jsonRequiredFields.join(", ")}`
+                  : "Web research response is not valid JSON after normalization",
+            });
+          }
+          effectiveResult = normalized;
+        }
+      }
+
+      clearModelCooldown(candidate);
+      result = effectiveResult;
+      break;
+    } catch (error) {
+      lastError = error;
+      markModelInCooldown(candidate);
+      openRouterLogger.error("callWebResearchModel", "Web research model attempt failed", {
+        requestedModel: model,
+        candidateModel: candidate,
+        attempt: index + 1,
+        statusCode: error instanceof OpenRouterApiError ? error.statusCode : undefined,
+        provider: error instanceof OpenRouterApiError ? error.providerName : undefined,
+        error: error instanceof Error ? error.message : String(error),
+      });
+
+      if (!shouldTryNextWebResearchModel(error) || index === candidates.length - 1) {
+        throw error;
+      }
+    }
+  }
+
+  if (!result) {
+    throw (lastError instanceof Error ? lastError : new Error("All web research model candidates failed"));
+  }
 
   // Cache the result
   if (oracleConfig.enableWebSearchCache) {
-    const cacheKey = { query: prompt, maxResults: 10 };
     setCachedWebSearch(cacheKey, result);
   }
 

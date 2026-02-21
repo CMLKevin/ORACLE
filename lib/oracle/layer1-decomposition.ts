@@ -2,6 +2,7 @@ import {
   callReasoningModel,
   callWebResearchModel,
   extractJson,
+  OpenRouterApiError,
 } from "../openrouter";
 import {
   Layer1Context,
@@ -11,6 +12,7 @@ import {
   FermiDecomposition,
   ResearchPlan,
   SearchResult,
+  SearchErrorKind,
   Finding,
   GapEvaluation,
   SynthesizedBaseRate,
@@ -104,7 +106,10 @@ async function discoverCurrentStateFromResolution(
   try {
     const result = await callWebResearchModel(
       webResearchModel,
-      currentStateDiscoveryUser(resolutionConditions)
+      currentStateDiscoveryUser(resolutionConditions),
+      {
+        jsonRequiredFields: ["canonicalQuestion", "currentStateSummary", "keyDrivers", "searchAngles"],
+      }
     );
 
     const parsed = extractJson<Partial<DiscoveredContext>>(result.content);
@@ -490,7 +495,10 @@ async function executeSearch(
   try {
     const result = await callWebResearchModel(
       ctx.webResearchModel,
-      referenceClassSearch(search.query, mainQuestionBrief)
+      referenceClassSearch(search.query, mainQuestionBrief),
+      {
+        jsonRequiredFields: ["findings", "gaps", "followUp"],
+      }
     );
 
     debugLog("executeSearch", `Search ${search.id} received response`, {
@@ -547,9 +555,40 @@ async function executeSearch(
       rawResponse: result.content,
     };
   } catch (error) {
+    let errorKind: SearchErrorKind = "unknown";
+    let errorStatusCode: number | undefined;
+    let errorMessage = error instanceof Error ? error.message : "Unknown error";
+
+    if (error instanceof OpenRouterApiError) {
+      errorStatusCode = error.statusCode;
+      errorMessage = error.providerMessage || error.message;
+      if (error.statusCode === 429) {
+        errorKind = "rate_limit";
+      } else if (error.statusCode === 401 || error.statusCode === 403) {
+        errorKind = "auth";
+      } else if (error.statusCode === 402) {
+        errorKind = "quota";
+      } else if (error.statusCode === 404) {
+        errorKind = "model_unavailable";
+      } else if (error.statusCode === 400) {
+        errorKind = "configuration";
+      } else if (error.statusCode >= 500) {
+        errorKind = "provider";
+      } else {
+        errorKind = "provider";
+      }
+    } else if (
+      error instanceof Error &&
+      /(timeout|timed out|econnrefused|enotfound|abort|network)/i.test(error.message)
+    ) {
+      errorKind = "network";
+    }
+
     // Return empty result on failure - graceful degradation
     debugError("executeSearch", `Search ${search.id} failed`, {
-      error: error instanceof Error ? error.message : error,
+      error: errorMessage,
+      errorKind,
+      errorStatusCode,
       stack: error instanceof Error ? error.stack : undefined,
       durationMs: Date.now() - searchStartTime,
     });
@@ -558,9 +597,12 @@ async function executeSearch(
       query: search.query,
       findings: [],
       gaps: [
-        `Search failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        `Search failed (${errorKind}): ${errorMessage}`,
       ],
       followUp: [],
+      errorKind,
+      errorMessage,
+      errorStatusCode,
     };
   }
 }
@@ -591,17 +633,24 @@ async function executeSearchBatch(
   );
 
   const totalFindings = results.reduce((sum, r) => sum + r.findings.length, 0);
-  const failedSearches = results.filter((r) => r.findings.length === 0 && r.gaps.some((g) => g.startsWith("Search failed")));
+  const failedSearches = results.filter((r) => r.findings.length === 0 && Boolean(r.errorMessage));
+  const failureKindCounts = failedSearches.reduce<Record<string, number>>((acc, result) => {
+    const key = result.errorKind || "unknown";
+    acc[key] = (acc[key] ?? 0) + 1;
+    return acc;
+  }, {});
 
   debugLog("executeSearchBatch", "Batch execution complete", {
     batchSize: searches.length,
     totalFindings,
     failedCount: failedSearches.length,
+    failureKinds: failureKindCounts,
     durationMs: Date.now() - batchStartTime,
     resultSummary: results.map((r) => ({
       searchId: r.searchId,
       findingsCount: r.findings.length,
-      hasError: r.gaps.some((g) => g.startsWith("Search failed")),
+      hasError: Boolean(r.errorMessage),
+      errorKind: r.errorKind,
     })),
   });
 
@@ -724,6 +773,8 @@ export async function executeResearchLoop(
   debugLog("executeResearchLoop", "Initial state", {
     pendingSearches: state.pendingSearches.length,
   });
+  let consecutiveAllFailedBatches = 0;
+  let consecutiveSystemicFailureBatches = 0;
 
   while (
     state.round < state.maxRounds &&
@@ -759,6 +810,16 @@ export async function executeResearchLoop(
 
     // Execute batch
     const batchResults = await executeSearchBatch(ctx, batch, mainQuestionBrief);
+    const batchFailedCount = batchResults.filter((r) => Boolean(r.errorMessage)).length;
+    const allBatchFailed = batchResults.length > 0 && batchFailedCount === batchResults.length;
+    const systemicFailureCount = batchResults.filter((r) =>
+      ["provider", "auth", "quota", "model_unavailable", "configuration"].includes(
+        r.errorKind || "unknown"
+      )
+    ).length;
+    const systemicFailureRatio = batchResults.length > 0
+      ? systemicFailureCount / batchResults.length
+      : 0;
 
     // Update state
     for (const result of batchResults) {
@@ -774,7 +835,37 @@ export async function executeResearchLoop(
       totalFindings: state.allFindings.length,
       totalSearches: state.searchResults.length,
       pendingSearches: state.pendingSearches.length,
+      batchFailedCount,
+      systemicFailureRatio,
     });
+
+    if (allBatchFailed && state.allFindings.length === 0) {
+      consecutiveAllFailedBatches += 1;
+    } else {
+      consecutiveAllFailedBatches = 0;
+    }
+
+    if (allBatchFailed && systemicFailureRatio >= 0.8) {
+      consecutiveSystemicFailureBatches += 1;
+    } else {
+      consecutiveSystemicFailureBatches = 0;
+    }
+
+    if (
+      state.round >= 2 &&
+      state.allFindings.length === 0 &&
+      (consecutiveAllFailedBatches >= 2 || consecutiveSystemicFailureBatches >= 2)
+    ) {
+      const lastErrors = batchResults
+        .map((r) => `${r.searchId}:${r.errorKind || "unknown"}:${r.errorMessage || "unknown"}`)
+        .join(" | ");
+      throw new Layer1Error(
+        `Systemic web research failure detected after ${state.searchResults.length} searches. ` +
+        `No findings were collected. Last errors: ${lastErrors}`,
+        "research_search",
+        true
+      );
+    }
 
     // After sufficient searches, evaluate gaps
     if (
@@ -1351,7 +1442,17 @@ async function researchOutcomeBaseRate(
         questionContext,
         ctx.resolutionConditions,
         allOutcomeLabels
-      )
+      ),
+      {
+        jsonRequiredFields: [
+          "outcomeId",
+          "findings",
+          "synthesizedBaseRate",
+          "comparativeAdvantages",
+          "comparativeDisadvantages",
+          "keyUncertainties",
+        ],
+      }
     );
 
     const parsed = extractJson<{

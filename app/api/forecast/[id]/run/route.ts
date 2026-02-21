@@ -6,6 +6,7 @@ import {
   getForecastForPipeline,
   type OutcomeDefinition,
 } from "@/lib/oracle/pipeline";
+import { recoverStaleRunningForecasts } from "@/lib/oracle/maintenance";
 import { createScopedLogger } from "@/lib/oracle/terminal-ui";
 
 const API_DEBUG = process.env.DEBUG_API === "true" || process.env.DEBUG === "true";
@@ -94,6 +95,7 @@ export async function POST(
   try {
     const { id } = params;
     runRouteLogger.banner("POST", "FORECAST RUN REQUEST RECEIVED", [`Forecast ID: ${id}`], "info");
+    await recoverStaleRunningForecasts({ forecastId: id });
 
     // Fetch forecast
     const forecast = await getForecastForPipeline(id);
@@ -219,6 +221,7 @@ export async function GET(
 ) {
   try {
     const { id } = params;
+    await recoverStaleRunningForecasts({ forecastId: id });
 
     const forecast = await db.forecast.findUnique({
       where: { id },
